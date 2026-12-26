@@ -19,14 +19,14 @@
 
 - `.` -> `dist/packages/index.js` / `dist/packages/index.d.ts` (re-exports `./core`, `./workers-ai`, `./resend`, `./backup`, and `./edge`)
 - `./core` -> `dist/packages/core/index.js` / `dist/packages/core/index.d.ts`
-- `./workers-ai` -> `dist/packages/workers-ai/index.js` / `dist/packages/workers-ai/index.d.ts` (atomic D1 `spend_counters` Neuron cap, UTF-8 byte & token-ID `measureInputTokens` worst-case holds, unbounded-payload refusal, SSE `tapSseUsage`, non-PRC Workers AI catalog, zero-retry client, Llama Guard 3 verifier, and deterministic grounding checker)
-- `./resend` -> `dist/packages/resend/index.js` / `dist/packages/resend/index.d.ts` (Resend `950`-contact lease-guarded D1 sync retaining capacity on timeouts/expired leases, slotless suppression enforcement, confirmed unsubscribe reconciliation, append-only SHA-256 `email_suppressions` ledger, D1 migrations, and zero-dep RFC 5322 MIME builder)
-- `./backup` -> `dist/packages/backup/index.js` / `dist/packages/backup/index.d.ts` (configurable D1 + R2 Cloudflare Workflow backup engine, pre-write `9` GB / `100k` Class A guards across blobs/manifests/schema/row pages/summary, true SQLite rowid paging, streaming PK/FK snapshot verification, and zero-egress SHA-256 restore drills returning counts and hashes only)
+- `./workers-ai` -> `dist/packages/workers-ai/index.js` / `dist/packages/workers-ai/index.d.ts` (atomic D1 `spend_counters` Neuron cap, UTF-8 byte & token-ID `measureInputTokens` worst-case holds, FLUX.2 Klein 4B MP and Whisper Large v3 Turbo byte/duration metering, verified catalog rates, `5016`/`3042`/`3006` refusal release, pre-call/post-reservation abort guards, unbounded-payload refusal, SSE `tapSseUsage`, non-PRC Workers AI catalog, zero-retry client, Llama Guard 3 verifier, and deterministic grounding checker)
+- `./resend` -> `dist/packages/resend/index.js` / `dist/packages/resend/index.d.ts` (Resend `950`-contact lease-guarded D1 sync retaining capacity on timeouts/expired leases, standalone slot-only mode when only `RESEND_GUARD_MIGRATION_SQL` is applied, slotless suppression enforcement, confirmed unsubscribe reconciliation, append-only SHA-256 `email_suppressions` ledger, D1 migrations, and zero-dep RFC 5322 MIME builder)
+- `./backup` -> `dist/packages/backup/index.js` / `dist/packages/backup/index.d.ts` (configurable D1 + R2 Cloudflare Workflow backup engine, pre-write `9` GB / `100k` Class A guards across blobs/manifests/schema/row pages/summary, true SQLite rowid paging, pre-load standalone unique indexes, atomic SCC staging for self-referencing/cyclic FKs, external-content FTS5 `'rebuild'`/`'integrity-check'`, streaming PK/FK snapshot verification, and zero-egress SHA-256 restore drills returning counts and hashes only)
 - `./edge` -> `dist/packages/edge/index.js` / `dist/packages/edge/index.d.ts` (hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay)
 
 ## Roadmap (Board #57)
 
-- Done: `CFG-1` (`#1`), `CFG-2` (`#4`, `#34`), `CFG-3` (`#5`, `#35`), `CFG-4` (`#6`, `#36`), `CFG-5` (`#22`)
+- Done: `CFG-1` (`#1`, `#38`), `CFG-2` (`#4`, `#34`, `#39`), `CFG-3` (`#5`, `#35`, `#40`), `CFG-4` (`#6`, `#36`, `#41`), `CFG-5` (`#22`)
 - Todo: `CFG-6` (Artifacts guard), `CFG-7` (SQLite Durable Object guard), `CFG-8` (standalone `./link` relay), `CFG-9` (KV/D1/Cron/Workflows guards), `CFG-10` (unified headroom snapshot and alerts), `CFG-11` (release pipeline and `v1.0.0` guide), `CFG-12` (Resend remote-contact inventory seeding)
 
 ## Documentation
