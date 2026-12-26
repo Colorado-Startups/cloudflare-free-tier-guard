@@ -20,6 +20,7 @@ export {
   type ResendOutcome,
 } from "./client.js";
 export {
+  backfillMemberNormalizedEmails,
   isEmailSuppressed,
   reconcilePendingResendPreferences,
   recordEmailSuppression,
@@ -52,6 +53,7 @@ export {
   EMAIL_SUPPRESSIONS_MIGRATION_SQL,
   RESEND_CONTACT_SLOTS_MIGRATION_SQL,
   RESEND_GUARD_MIGRATION_SQL,
+  RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL,
   RESEND_MEMBER_LEASE_ALTER_SQL,
   RESEND_MEMBER_SYNC_SCHEMA_SQL,
 } from "./schema.js";

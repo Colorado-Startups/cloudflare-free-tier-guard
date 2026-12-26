@@ -5,7 +5,28 @@
 const BASE64_LINE = 76;
 const WORD_BYTES = 45;
 const HEADER_CONTROL_RE = /[\r\n\u0000-\u001f\u007f]+/g;
+const HEADER_CONTROL_TEST_RE = /[\r\n\u0000-\u001f\u007f]/;
+const ADDR_FORBIDDEN_RE = /[\s<>,;"\\():[\]]/;
 const encoder = new TextEncoder();
+
+function validateAddrSpec(raw: unknown, errorMessage: string): string {
+  if (typeof raw !== "string" || HEADER_CONTROL_TEST_RE.test(raw)) {
+    throw new TypeError(errorMessage);
+  }
+  const value = raw.trim();
+  if (!value || ADDR_FORBIDDEN_RE.test(value)) {
+    throw new TypeError(errorMessage);
+  }
+  const parts = value.split("@");
+  if (parts.length !== 2) {
+    throw new TypeError(errorMessage);
+  }
+  const [local, domain] = parts as [string, string];
+  if (!local || !domain || domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) {
+    throw new TypeError(errorMessage);
+  }
+  return value;
+}
 
 export interface SendEmailBindingLike<TMessage = unknown> {
   send(message: TMessage): Promise<unknown>;
@@ -47,6 +68,9 @@ function toBase64(text: string): string {
  */
 export function encodeRfc2047Words(text: string): string {
   const clean = singleLine(text);
+  if (!clean) {
+    return "";
+  }
   const chunks: string[] = [""];
   let bytes = 0;
   for (const ch of clean) {
@@ -66,21 +90,16 @@ export function encodeRfc2047Words(text: string): string {
  * so body newlines can never inject headers and lines stay within 76 chars.
  */
 export function buildRawPlainTextEmail(options: PlainTextEmailOptions): string {
-  const from = singleLine(options.from);
-  const to = singleLine(options.to);
-  if (!from || !from.includes("@")) {
-    throw new TypeError("from must be a valid email address");
-  }
-  if (!to || !to.includes("@")) {
-    throw new TypeError("to must be a valid email address");
-  }
-  const atIndex = from.indexOf("@");
-  const domain = from.slice(atIndex + 1).trim();
+  const from = validateAddrSpec(options.from, "from must be a valid email address");
+  const to = validateAddrSpec(options.to, "to must be a valid email address");
+  const domain = from.slice(from.indexOf("@") + 1);
   const dateHeader = (options.date ?? new Date()).toUTCString().replace(/GMT$/, "+0000");
-  const messageId = singleLine(options.messageId ?? `${crypto.randomUUID()}@${domain}`);
-  const fromHeader = options.fromName?.trim()
-    ? `${encodeRfc2047Words(options.fromName)} <${from}>`
-    : `<${from}>`;
+  const messageId =
+    options.messageId === undefined
+      ? `${crypto.randomUUID()}@${domain}`
+      : validateAddrSpec(options.messageId, "messageId must be a valid Message-ID");
+  const encodedFromName = options.fromName !== undefined ? encodeRfc2047Words(options.fromName) : "";
+  const fromHeader = encodedFromName ? `${encodedFromName} <${from}>` : `<${from}>`;
   const encodedBody = toBase64(String(options.bodyText ?? ""));
   const bodyLines = encodedBody.match(new RegExp(`.{1,${BASE64_LINE}}`, "g")) ?? [""];
 
@@ -116,10 +135,8 @@ export async function sendPlainTextEmail<TMessage>(
     return false;
   }
   try {
-    const from = singleLine(options.from);
-    const to = singleLine(options.to);
     const raw = buildRawPlainTextEmail(options);
-    await binding.send(options.createMessage(from, to, raw));
+    await binding.send(options.createMessage(options.from.trim(), options.to.trim(), raw));
     return true;
   } catch (err) {
     options.onError?.(err);

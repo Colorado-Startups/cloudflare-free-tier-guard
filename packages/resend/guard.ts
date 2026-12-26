@@ -103,6 +103,97 @@ function resolveLeaseMs(opts?: ResendGuardOptions): number {
   return lease;
 }
 
+async function ensureMemberNormalizedEmail(
+  db: ResendD1DatabaseLike,
+  memberId: string,
+): Promise<void> {
+  const row = await db
+    .prepare("SELECT email, email_normalized FROM community_members WHERE id = ?")
+    .bind(memberId)
+    .first<{ email: string; email_normalized: string | null }>();
+  if (!row) return;
+  const expected = normalizeContactEmail(row.email);
+  if (row.email_normalized !== expected) {
+    await db
+      .prepare("UPDATE community_members SET email_normalized = ? WHERE id = ? AND email = ?")
+      .bind(expected, memberId, row.email)
+      .run();
+  }
+}
+
+const INLINE_BACKFILL_LIMIT = 25;
+const MEMBER_PRECEDENCE_ORDER =
+  "ORDER BY CASE WHEN m.resend_sync_status = 'suppressed' OR mp.newsletter_opt_in = 0 THEN 0 ELSE 1 END, m.resend_synced DESC, CASE WHEN m.resend_sync_status = 'reserving' THEN 0 ELSE 1 END LIMIT 1";
+
+/**
+ * Backfills `community_members.email_normalized` using JS Unicode case-folding
+ * (`normalizeContactEmail`) for rows where it is `NULL`. Uses cursor pagination
+ * on `id` so concurrent updates cannot cause an early exit.
+ */
+export async function backfillMemberNormalizedEmails(
+  db: ResendD1DatabaseLike,
+  batchSize = 100,
+): Promise<number> {
+  if (!Number.isSafeInteger(batchSize) || batchSize <= 0) {
+    throw new RangeError("batchSize must be a positive safe integer");
+  }
+  let total = 0;
+  let lastId: string | null = null;
+  for (;;) {
+    const batch: ResendD1Result<{ id: string; email: string }> =
+      lastId === null
+        ? await db
+            .prepare("SELECT id, email FROM community_members WHERE email_normalized IS NULL ORDER BY id LIMIT ?")
+            .bind(batchSize)
+            .all<{ id: string; email: string }>()
+        : await db
+            .prepare(
+              "SELECT id, email FROM community_members WHERE email_normalized IS NULL AND id > ? ORDER BY id LIMIT ?",
+            )
+            .bind(lastId, batchSize)
+            .all<{ id: string; email: string }>();
+    const rows = batch.results ?? [];
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      const res = await db
+        .prepare(
+          "UPDATE community_members SET email_normalized = ? WHERE id = ? AND email = ? AND email_normalized IS NULL",
+        )
+        .bind(normalizeContactEmail(row.email), row.id, row.email)
+        .run();
+      if ((res.meta?.changes ?? 0) > 0) {
+        total += 1;
+      }
+      lastId = row.id;
+    }
+    if (rows.length < batchSize) break;
+  }
+  return total;
+}
+
+async function backfillMemberNormalizedEmailsBounded(
+  db: ResendD1DatabaseLike,
+): Promise<void> {
+  const batch = await db
+    .prepare("SELECT id, email FROM community_members WHERE email_normalized IS NULL ORDER BY id LIMIT ?")
+    .bind(INLINE_BACKFILL_LIMIT + 1)
+    .all<{ id: string; email: string }>();
+  const rows = batch.results ?? [];
+  if (rows.length > INLINE_BACKFILL_LIMIT) {
+    throw new Error(
+      "Unbackfilled community_members.email_normalized rows exceed inline limit; run backfillMemberNormalizedEmails() before syncSlotResendContactGuarded()",
+    );
+  }
+  for (const row of rows) {
+    await db
+      .prepare(
+        "UPDATE community_members SET email_normalized = ? WHERE id = ? AND email = ? AND email_normalized IS NULL",
+      )
+      .bind(normalizeContactEmail(row.email), row.id, row.email)
+      .run();
+  }
+}
+
 /**
  * Records a SHA-256 hash of a normalized email in the append-only
  * `email_suppressions` ledger. Never stores raw email addresses.
@@ -162,6 +253,7 @@ export async function syncResendContactGuarded(
 
   const normalizedInput = normalizeContactEmail(input.email);
   const emailHash = await emailSha256Hex(normalizedInput);
+  await ensureMemberNormalizedEmail(db, input.memberId);
 
   if (!input.allowVerifiedReoptIn) {
     const suppressed = await db
@@ -171,7 +263,7 @@ export async function syncResendContactGuarded(
     if (suppressed) {
       await db
         .prepare(
-          "UPDATE community_members SET resend_sync_status = 'suppressed', updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_synced = 0",
+          "UPDATE community_members SET resend_sync_status = 'suppressed', updated_at = ? WHERE id = ? AND email_normalized = ? AND resend_synced = 0",
         )
         .bind(nowIso, input.memberId, normalizedInput)
         .run();
@@ -231,7 +323,7 @@ export async function syncResendContactGuarded(
                  updated_at = ?
              WHERE id = ?
                AND resend_synced = 0
-               AND LOWER(TRIM(email)) = ?
+               AND email_normalized = ?
                AND ((SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots WHERE email_sha256 != ?)) < ?
                AND EXISTS (
                  SELECT 1 FROM member_preferences
@@ -262,7 +354,7 @@ export async function syncResendContactGuarded(
                  updated_at = ?
              WHERE id = ?
                AND resend_synced = 0
-               AND LOWER(TRIM(email)) = ?
+               AND email_normalized = ?
                AND ((SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots WHERE email_sha256 != ?)) < ?${suppressionClause}`,
           )
           .bind(
@@ -302,7 +394,7 @@ export async function syncResendContactGuarded(
       }
       await db
         .prepare(
-          "UPDATE community_members SET resend_sync_status = 'cap_deferred', updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_synced = 0 AND resend_sync_status != 'suppressed'",
+          "UPDATE community_members SET resend_sync_status = 'cap_deferred', updated_at = ? WHERE id = ? AND email_normalized = ? AND resend_synced = 0 AND resend_sync_status != 'suppressed'",
         )
         .bind(nowIso, input.memberId, normalizedInput)
         .run();
@@ -370,7 +462,7 @@ export async function syncResendContactGuarded(
              (resend_claim_expires_at IS NOT NULL AND resend_claim_expires_at <= ?)
              OR (resend_claim_expires_at IS NULL AND updated_at <= ?)
            )
-           AND LOWER(TRIM(email)) = ?
+           AND email_normalized = ?
            AND NOT EXISTS (
              SELECT 1 FROM member_preferences
              WHERE member_id = ? AND newsletter_opt_in = 0
@@ -406,7 +498,7 @@ export async function syncResendContactGuarded(
          WHERE id = ?
            AND resend_synced = 1
            AND resend_sync_status = 'suppressed'
-           AND LOWER(TRIM(email)) = ?
+           AND email_normalized = ?
            AND EXISTS (
              SELECT 1 FROM member_preferences
              WHERE member_id = ? AND newsletter_opt_in = 1
@@ -433,7 +525,7 @@ export async function syncResendContactGuarded(
          WHERE id = ?
            AND resend_synced = 1
            AND resend_sync_status = ?
-           AND LOWER(TRIM(email)) = ?
+           AND email_normalized = ?
            AND NOT EXISTS (
              SELECT 1 FROM member_preferences
              WHERE member_id = ? AND newsletter_opt_in = 0
@@ -465,7 +557,7 @@ export async function syncResendContactGuarded(
                  resend_slot_owner = NULL,
                  updated_at = ?
              WHERE id = ?
-               AND LOWER(TRIM(email)) = ?
+               AND email_normalized = ?
                AND resend_sync_status = 'reserving'
                AND resend_claim_token = ?
                AND resend_slot_owner = ?`,
@@ -482,7 +574,7 @@ export async function syncResendContactGuarded(
                    resend_claim_expires_at = CASE WHEN resend_claim_token = ? THEN NULL ELSE resend_claim_expires_at END,
                    updated_at = ?
                WHERE id = ?
-                 AND LOWER(TRIM(email)) = ?
+                 AND email_normalized = ?
                  AND resend_slot_owner = ?`,
             )
             .bind(heldClaimToken, heldClaimToken, nowIso, input.memberId, normalizedInput, heldClaimToken)
@@ -505,7 +597,7 @@ export async function syncResendContactGuarded(
                resend_slot_owner = NULL,
                updated_at = ?
            WHERE id = ?
-             AND LOWER(TRIM(email)) = ?
+             AND email_normalized = ?
              AND resend_sync_status = 'reserving'
              AND resend_claim_token = ?
              AND resend_slot_owner = ?`,
@@ -524,7 +616,7 @@ export async function syncResendContactGuarded(
                  resend_claim_expires_at = CASE WHEN resend_claim_token = ? THEN NULL ELSE resend_claim_expires_at END,
                  updated_at = ?
              WHERE id = ?
-               AND LOWER(TRIM(email)) = ?
+               AND email_normalized = ?
                AND resend_slot_owner = ?`,
           )
           .bind(heldClaimToken, heldClaimToken, nowIso, input.memberId, normalizedInput, heldClaimToken)
@@ -542,7 +634,7 @@ export async function syncResendContactGuarded(
                resend_claim_expires_at = NULL,
                updated_at = ?
            WHERE id = ?
-             AND LOWER(TRIM(email)) = ?
+             AND email_normalized = ?
              AND resend_sync_status = 'reserving'
              AND resend_claim_token = ?`,
         )
@@ -553,7 +645,7 @@ export async function syncResendContactGuarded(
     const nextStatus = previousStatus === "synced" ? "synced" : "error";
     await db
       .prepare(
-        "UPDATE community_members SET resend_synced = 1, resend_sync_status = ?, updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_sync_status != 'suppressed'",
+        "UPDATE community_members SET resend_synced = 1, resend_sync_status = ?, updated_at = ? WHERE id = ? AND email_normalized = ? AND resend_sync_status != 'suppressed'",
       )
       .bind(nextStatus, nowIso, input.memberId, normalizedInput)
       .run();
@@ -616,7 +708,7 @@ export async function syncResendContactGuarded(
              resend_slot_owner = NULL,
              updated_at = ?
          WHERE id = ?
-           AND LOWER(TRIM(email)) = ?
+           AND email_normalized = ?
            AND (resend_claim_token IS NULL OR resend_claim_token = ?)
            AND (
              resend_sync_status != 'synced'
@@ -661,7 +753,7 @@ export async function syncResendContactGuarded(
                resend_slot_owner = NULL,
                updated_at = ?
            WHERE id = ?
-             AND LOWER(TRIM(email)) = ?
+             AND email_normalized = ?
              AND resend_sync_status = 'reserving'
              AND resend_claim_token = ?`,
         )
@@ -676,7 +768,7 @@ export async function syncResendContactGuarded(
                resend_contact_id = COALESCE(?, resend_contact_id),
                resend_slot_owner = NULL,
                updated_at = ?
-           WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_sync_status != 'suppressed'`,
+           WHERE id = ? AND email_normalized = ? AND resend_sync_status != 'suppressed'`,
         )
         .bind(nowIso, result.contactId, nowIso, input.memberId, normalizedInput)
         .run();
@@ -704,7 +796,7 @@ export async function syncResendContactGuarded(
     if (heldClaimToken) {
       await db
         .prepare(
-          "UPDATE community_members SET resend_slot_owner = NULL, updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_slot_owner = ?",
+          "UPDATE community_members SET resend_slot_owner = NULL, updated_at = ? WHERE id = ? AND email_normalized = ? AND resend_slot_owner = ?",
         )
         .bind(nowIso, input.memberId, normalizedInput, heldClaimToken)
         .run();
@@ -765,6 +857,9 @@ export async function syncSlotResendContactGuarded(
   const normalized = normalizeContactEmail(input.email);
   const emailHash = await emailSha256Hex(normalized);
   const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
+  if (useMemberTables) {
+    await backfillMemberNormalizedEmailsBounded(db);
+  }
 
   const countUsedSlots = async (): Promise<number> => {
     const sql = useMemberTables
@@ -868,7 +963,8 @@ export async function syncSlotResendContactGuarded(
           `SELECT m.resend_sync_status, mp.newsletter_opt_in
            FROM community_members m
            LEFT JOIN member_preferences mp ON mp.member_id = m.id
-           WHERE LOWER(TRIM(m.email)) = ?`,
+           WHERE m.email_normalized = ?
+           ${MEMBER_PRECEDENCE_ORDER}`,
         )
         .bind(normalized)
         .first<{ resend_sync_status: string; newsletter_opt_in: number | null }>();
@@ -924,7 +1020,8 @@ export async function syncSlotResendContactGuarded(
         `SELECT m.resend_sync_status, mp.newsletter_opt_in
          FROM community_members m
          LEFT JOIN member_preferences mp ON mp.member_id = m.id
-         WHERE LOWER(TRIM(m.email)) = ?`,
+         WHERE m.email_normalized = ?
+         ${MEMBER_PRECEDENCE_ORDER}`,
       )
       .bind(normalized)
       .first<{ resend_sync_status: string; newsletter_opt_in: number | null }>();
@@ -937,7 +1034,7 @@ export async function syncSlotResendContactGuarded(
       if (unsub !== "ok" && unsub !== "skipped") {
         await db
           .prepare(
-            "UPDATE community_members SET resend_sync_status = 'error', updated_at = ? WHERE LOWER(TRIM(email)) = ? AND (resend_sync_status != 'synced' OR EXISTS (SELECT 1 FROM email_suppressions WHERE email_sha256 = ?) OR EXISTS (SELECT 1 FROM member_preferences WHERE member_id = community_members.id AND newsletter_opt_in = 0))",
+            "UPDATE community_members SET resend_sync_status = 'error', updated_at = ? WHERE email_normalized = ? AND (resend_sync_status != 'synced' OR EXISTS (SELECT 1 FROM email_suppressions WHERE email_sha256 = ?) OR EXISTS (SELECT 1 FROM member_preferences WHERE member_id = community_members.id AND newsletter_opt_in = 0))",
           )
           .bind(nowIso, normalized, emailHash)
           .run();
@@ -953,7 +1050,8 @@ export async function syncSlotResendContactGuarded(
         `SELECT m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
          FROM community_members m
          LEFT JOIN member_preferences mp ON mp.member_id = m.id
-         WHERE LOWER(TRIM(m.email)) = ?`,
+         WHERE m.email_normalized = ?
+         ${MEMBER_PRECEDENCE_ORDER}`,
       )
       .bind(normalized)
       .first<{ resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();
@@ -1016,7 +1114,7 @@ export async function syncSlotResendContactGuarded(
                SELECT 1 FROM email_suppressions WHERE email_sha256 = ?
              )
              AND NOT EXISTS (
-               SELECT 1 FROM community_members WHERE LOWER(TRIM(email)) = ? AND resend_synced = 1
+               SELECT 1 FROM community_members WHERE email_normalized = ? AND resend_synced = 1
              )
              AND (
                (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) +
@@ -1074,7 +1172,8 @@ export async function syncSlotResendContactGuarded(
           `SELECT m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
            FROM community_members m
            LEFT JOIN member_preferences mp ON mp.member_id = m.id
-           WHERE LOWER(TRIM(m.email)) = ?`,
+           WHERE m.email_normalized = ?
+           ${MEMBER_PRECEDENCE_ORDER}`,
         )
         .bind(normalized)
         .first<{ resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();
@@ -1108,10 +1207,11 @@ export async function unsubscribeResendContact(
   }
   const nowIso = (opts.now ?? new Date()).toISOString();
   const normalizedInput = normalizeContactEmail(input.email);
+  await ensureMemberNormalizedEmail(db, input.memberId);
   const markStatus = async (status: "suppressed" | "error") => {
     await db
       .prepare(
-        "UPDATE community_members SET resend_sync_status = ?, resend_claim_token = NULL, resend_claim_expires_at = NULL, updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ?",
+        "UPDATE community_members SET resend_sync_status = ?, resend_claim_token = NULL, resend_claim_expires_at = NULL, updated_at = ? WHERE id = ? AND email_normalized = ?",
       )
       .bind(status, nowIso, input.memberId, normalizedInput)
       .run();
