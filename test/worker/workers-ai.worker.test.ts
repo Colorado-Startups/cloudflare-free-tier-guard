@@ -233,4 +233,62 @@ describe("atomic D1 Workers AI Neuron caps & zero-retry client (CFG-2)", () => {
       expect(res.reason).toBe("daily_neuron_limit");
     }
   });
+
+  it("blocks token-dense UTF-8 and token-ID arrays before ai.run() and refuses unbounded payloads (#9)", async () => {
+    const db = (env as unknown as TestBindings).DB;
+    await resetTable(db);
+    const now = () => new Date("2026-12-26T12:00:00Z");
+    let calls = 0;
+
+    const binding = createMeteredWorkersAiBinding(
+      {
+        async run() {
+          calls += 1;
+          return { data: [[0.1]], usage: { neurons: 2 } };
+        },
+      },
+      db,
+      { dailyNeuronCap: 60, now },
+    );
+
+    // Multi-byte UTF-8 prompt: UTF-8 byte length pushes worst-case hold past dailyNeuronCap.
+    const utf8Prompt = "🚀".repeat(500);
+    await expect(
+      binding.run("@cf/meta/llama-guard-3-8b", {
+        messages: [{ role: "user", content: utf8Prompt }],
+        max_tokens: 1,
+      }),
+    ).rejects.toThrow(BudgetExhaustedError);
+    expect(calls).toBe(0);
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(0);
+
+    // Large numeric token-ID array on EmbeddingGemma: 100k token IDs => 108 Neurons > 60 cap.
+    const largeTokenIds = Array.from({ length: 100_000 }, (_, i) => i);
+    await expect(
+      binding.run("@cf/google/embeddinggemma-2", { text: largeTokenIds }),
+    ).rejects.toThrow(BudgetExhaustedError);
+    expect(calls).toBe(0);
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(0);
+
+    // Allowed small token-ID array succeeds and settles to actual billed neurons.
+    await binding.run("@cf/google/embeddinggemma-2", { text: [1, 2, 3, 4] });
+    expect(calls).toBe(1);
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(2);
+
+    // Unbounded payloads and non-token models fail closed with ModelRefusedError.
+    await expect(binding.run("@cf/openai/gpt-oss-20b", {})).rejects.toThrow(ModelRefusedError);
+    await expect(
+      binding.run("@cf/openai/gpt-oss-20b", {
+        messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/a.png" } }] }],
+      }),
+    ).rejects.toThrow(ModelRefusedError);
+    await expect(
+      binding.run("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "cat" }),
+    ).rejects.toThrow(ModelRefusedError);
+    await expect(
+      binding.run("@cf/openai/whisper-large-v3-turbo", { audio: "AAAA" }),
+    ).rejects.toThrow(ModelRefusedError);
+    expect(calls).toBe(1);
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(2);
+  });
 });

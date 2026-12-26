@@ -407,7 +407,12 @@ export function createMeteredWorkersAiBinding(
       const forward = forwardedWorkersAiOptions(model, callOptions, forwardConfig);
       const current = now();
       const period = utcDayPeriod(current);
-      const hold = worstCaseNeurons(model, input);
+      let hold: number;
+      try {
+        hold = worstCaseNeurons(model, input);
+      } catch (err) {
+        throw new ModelRefusedError(err instanceof Error ? err.message : "unbounded_payload");
+      }
       const reserved = await reserveD1Budget(db, {
         meter,
         period,

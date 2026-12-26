@@ -15,7 +15,9 @@ import {
   isBlockingSafetyVerdict,
   isExcludedWorkersAiModelId,
   isWorkersAiQuotaError,
+  measureInputTokens,
   neuronRateFor,
+  neuronsForTokens,
   parseLlamaGuardVerdict,
   parseSafeCap,
   tapSseUsage,
@@ -284,4 +286,64 @@ test("tapSseUsage settles exactly once when cancelled during in-flight pull", as
   await pendingRead;
   assert.equal(onEndCalls, 0);
   assert.equal(onCancelCalls, 1);
+});
+
+test("worstCaseNeurons conservatively bounds token-dense text, token-ID arrays, and rejects unbounded payloads (#9)", () => {
+  const model = "@cf/meta/llama-guard-3-8b";
+  const rate = neuronRateFor(model);
+
+  // Short alternating words, dense code/punctuation, and multi-byte UTF-8.
+  const samples = [
+    "a b c d e f g h i j ".repeat(50),
+    "{}[]()!@#$%^&*+=<>?/\\|;:~`".repeat(40),
+    "🚀こんにちは世界".repeat(40),
+  ];
+  const encoder = new TextEncoder();
+  for (const sample of samples) {
+    const payload = { messages: [{ role: "user", content: sample }], max_tokens: 10 };
+    const hold = worstCaseNeurons(model, payload);
+    const optimisticOld = neuronsForTokens(
+      model,
+      Math.ceil(sample.length / 3) + rate.templateTokens,
+      10,
+    );
+    const byteBound = neuronsForTokens(
+      model,
+      encoder.encode(sample).length + rate.templateTokens,
+      10,
+    );
+    assert.ok(hold >= byteBound, `hold ${hold} must be >= UTF-8 byte bound ${byteBound}`);
+    assert.ok(hold > optimisticOld, `hold ${hold} must exceed optimistic chars/3 ${optimisticOld}`);
+  }
+
+  // Numeric token-ID arrays for EmbeddingGemma.
+  const embModel = "@cf/google/embeddinggemma-2";
+  const ids1d = Array.from({ length: 1_000 }, (_, i) => i + 1);
+  const ids2d = [ids1d, ids1d];
+  assert.equal(measureInputTokens({ text: ids1d }), 1_004);
+  assert.equal(measureInputTokens({ text: ids2d }), 2_008);
+  assert.equal(measureInputTokens({ input: ids1d }), 1_004);
+  assert.equal(measureInputTokens({ input: ids2d }), 2_008);
+  assert.equal(worstCaseNeurons(embModel, { text: ids1d }), neuronsForTokens(embModel, 1_004, 0));
+  assert.equal(worstCaseNeurons(embModel, { input: ids2d }), neuronsForTokens(embModel, 2_008, 0));
+
+  // Fail closed on unbounded / malformed payloads and non-token models.
+  assert.throws(() => worstCaseNeurons(model, {}), TypeError);
+  assert.throws(() => worstCaseNeurons(model, null), TypeError);
+  assert.throws(() => worstCaseNeurons(model, { audio: "AAAA" }), TypeError);
+  assert.throws(() => worstCaseNeurons(model, { multipart: { body: null } }), TypeError);
+  assert.throws(
+    () =>
+      worstCaseNeurons(model, {
+        messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/a.png" } }] }],
+      }),
+    TypeError,
+  );
+  assert.throws(() => worstCaseNeurons(embModel, { text: [-1] }), TypeError);
+  assert.throws(() => worstCaseNeurons(embModel, { text: [1.5] }), TypeError);
+  assert.throws(() => worstCaseNeurons(embModel, { text: [] }), TypeError);
+  assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_tokens: -5 }), TypeError);
+  assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_tokens: "100" }), TypeError);
+  assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain" }), TypeError);
+  assert.throws(() => worstCaseNeurons("@cf/openai/whisper-large-v3-turbo", { prompt: "hi" }), TypeError);
 });
