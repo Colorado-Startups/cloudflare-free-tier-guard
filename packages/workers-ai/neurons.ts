@@ -655,7 +655,7 @@ function worstCaseImageNeurons(model: string, input: unknown): number {
   for (const key of Object.keys(input)) {
     const val = input[key];
     if (val === undefined) continue;
-    if (IMAGE_DISALLOWED_KEYS.has(key)) {
+    if (IMAGE_DISALLOWED_KEYS.has(key) || /^input_image_\d+$/.test(key)) {
       throw new TypeError(`Workers AI image payload field "${key}" cannot be safely bounded`);
     }
     assertNoBinaryOrStream(val, key);

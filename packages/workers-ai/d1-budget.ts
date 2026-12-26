@@ -414,7 +414,13 @@ async function inspectImageMultipart(
     throw new ModelRefusedError("Workers AI image multipart payload must contain a ReadableStream and multipart/form-data contentType");
   }
 
-  const [inspectStream, forwardStream] = (body as ReadableStream<Uint8Array>).tee();
+  let inspectStream: ReadableStream<Uint8Array>;
+  let forwardStream: ReadableStream<Uint8Array>;
+  try {
+    [inspectStream, forwardStream] = (body as ReadableStream<Uint8Array>).tee();
+  } catch (err) {
+    throw new ModelRefusedError(err instanceof Error ? err.message : "invalid_multipart_stream");
+  }
   const cancelForward = async (): Promise<void> => {
     await forwardStream.cancel().catch(() => undefined);
   };
@@ -472,28 +478,63 @@ async function inspectImageMultipart(
  * 5xx, timeouts, aborts, and unknown errors return false so worst-case holds stay intact.
  */
 export function isRefusedUnbilledError(error: unknown): boolean {
+  const parts: string[] = [];
+  if (error instanceof Error) {
+    parts.push(error.name, error.message);
+  } else if (error && typeof error === "object") {
+    const record = error as {
+      status?: unknown;
+      statusCode?: unknown;
+      name?: unknown;
+      message?: unknown;
+      code?: unknown;
+      errors?: unknown;
+    };
+    if (typeof record.name === "string") parts.push(record.name);
+    if (typeof record.message === "string") parts.push(record.message);
+    if (Array.isArray(record.errors)) {
+      for (const entry of record.errors) {
+        if (entry && typeof entry === "object" && typeof (entry as { message?: unknown }).message === "string") {
+          parts.push((entry as { message: string }).message);
+        }
+      }
+    }
+  } else {
+    parts.push(String(error));
+  }
+
+  let hasRefusedCode = false;
   if (error && typeof error === "object") {
     const record = error as { status?: unknown; statusCode?: unknown; name?: unknown; code?: unknown; errors?: unknown };
     if (typeof record.status === "number" && record.status >= 500) return false;
     if (typeof record.statusCode === "number" && record.statusCode >= 500) return false;
     if (record.name === "TimeoutError" || record.name === "AbortError") return false;
-  }
-  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
-  if (/TimeoutError|AbortError|timed?\s*out|\b5\d{2}\b/i.test(text)) {
-    return false;
-  }
-  if (error && typeof error === "object") {
-    const record = error as { code?: unknown; errors?: unknown };
-    if (typeof record.code === "number" && REFUSED_UNBILLED_CODES.has(record.code)) return true;
+    if (typeof record.code === "number") {
+      if (record.code === 3007 || record.code === 3008 || (record.code >= 500 && record.code <= 599)) return false;
+      if (REFUSED_UNBILLED_CODES.has(record.code)) hasRefusedCode = true;
+    }
     if (Array.isArray(record.errors)) {
       for (const entry of record.errors) {
-        if (entry && typeof entry === "object" && typeof (entry as { code?: unknown }).code === "number") {
-          if (REFUSED_UNBILLED_CODES.has((entry as { code: number }).code)) return true;
+        if (!entry || typeof entry !== "object") continue;
+        const e = entry as { status?: unknown; statusCode?: unknown; code?: unknown };
+        if (typeof e.status === "number" && e.status >= 500) return false;
+        if (typeof e.statusCode === "number" && e.statusCode >= 500) return false;
+        if (typeof e.code === "number") {
+          if (e.code === 3007 || e.code === 3008 || (e.code >= 500 && e.code <= 599)) return false;
+          if (REFUSED_UNBILLED_CODES.has(e.code)) hasRefusedCode = true;
         }
       }
     }
   }
-  return /\b(?:3006|3036|3040|3042|5016|400|401|403|404|405|409|413|415|422|429)\b|capacity|too many requests|rate.?limit/i.test(text);
+
+  const text = parts.join(" ");
+  if (/TimeoutError|AbortError|timed?\s*out|\b(?:3007|3008|5\d{2})\b/i.test(text)) {
+    return false;
+  }
+  return (
+    hasRefusedCode ||
+    /\b(?:3006|3036|3040|3042|5016|400|401|403|404|405|409|413|415|422|429)\b|capacity|too many requests|rate.?limit/i.test(text)
+  );
 }
 
 export interface ForwardedOptionsConfig {

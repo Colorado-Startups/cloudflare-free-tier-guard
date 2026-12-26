@@ -383,6 +383,7 @@ test("worstCaseNeurons conservatively bounds token-dense text, token-ID arrays, 
   assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_output_tokens: "200" }), TypeError);
   assert.throws(() => worstCaseNeurons(model, { input: "hi", instructions: 42 }), TypeError);
   assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain", image: "AAAA" }), TypeError);
+  assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain", input_image_0: "AAAA" }), TypeError);
   assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain", width: 4096 }), TypeError);
   assert.throws(() => worstCaseNeurons("@cf/openai/whisper-large-v3-turbo", { prompt: "hi" }), TypeError);
   assert.throws(() => worstCaseNeurons("@cf/openai/whisper-large-v3-turbo", { audio: "not-valid-b64!" }), TypeError);
@@ -452,6 +453,10 @@ test("isRefusedUnbilledError recognizes 5016, 3042, and 3006 while keeping holds
   assert.equal(isRefusedUnbilledError({ code: 3006 }), true);
 
   assert.equal(isRefusedUnbilledError({ status: 500, code: 5016, message: "internal" }), false);
+  assert.equal(isRefusedUnbilledError({ code: 5016, message: "503 unavailable" }), false);
+  assert.equal(isRefusedUnbilledError({ errors: [{ code: 3007 }, { code: 3006 }] }), false);
+  assert.equal(isRefusedUnbilledError({ errors: [{ code: 3008 }] }), false);
+  assert.equal(isRefusedUnbilledError({ code: 502 }), false);
   assert.equal(isRefusedUnbilledError(new Error("503 service unavailable")), false);
   assert.equal(isRefusedUnbilledError(Object.assign(new Error("timed out"), { name: "TimeoutError" })), false);
   assert.equal(isRefusedUnbilledError(Object.assign(new Error("aborted"), { name: "AbortError" })), false);
