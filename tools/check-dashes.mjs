@@ -1,39 +1,45 @@
 #!/usr/bin/env node
 // Fail on Unicode em dashes or spaced en dashes in tracked text files.
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'target', 'dist', 'generated', '__pycache__', '.wrangler']);
+const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXTS = new Set([
   '.md', '.mjs', '.js', '.ts', '.mts', '.rs', '.toml', '.json', '.jsonc',
   '.yml', '.yaml', '.html', '.css', '.py', '.sh', '.xml', '.plist', '.txt',
 ]);
 
-function walk(dir, out = []) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (SKIP_DIRS.has(entry.name)) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walk(full, out);
-    } else if (entry.isFile()) {
-      const ext = path.extname(entry.name);
-      if (EXTS.has(ext) || entry.name === 'NOTICE' || entry.name === 'LICENSE') {
-        out.push(full);
-      }
-    }
-  }
-  return out;
+function trackedFiles(root) {
+  const out = execFileSync('git', ['ls-files', '-z'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return out.split('\0').filter((rel) => rel.length > 0);
 }
 
 function main() {
+  const root = process.argv[2] ? path.resolve(process.argv[2]) : DEFAULT_ROOT;
   const hits = [];
-  for (const file of walk(ROOT)) {
-    if (path.basename(file) === 'check-dashes.mjs') continue;
-    const rel = path.relative(ROOT, file);
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+  for (const rel of trackedFiles(root)) {
+    const base = path.basename(rel);
+    if (base === 'check-dashes.mjs') continue;
+    if (!EXTS.has(path.extname(base)) && base !== 'NOTICE' && base !== 'LICENSE') continue;
+    const full = path.join(root, rel);
+    let stat;
+    try {
+      stat = fs.lstatSync(full);
+    } catch (err) {
+      if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+        continue;
+      }
+      throw err;
+    }
+    if (!stat.isFile()) continue;
+    const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i] ?? '';
       if (line.includes('\u2014') || line.includes(' \u2013 ')) {
