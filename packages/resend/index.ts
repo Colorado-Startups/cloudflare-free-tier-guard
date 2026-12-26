@@ -36,6 +36,7 @@ export {
   type ResendD1Result,
   type ResendGuardEnv,
   type ResendGuardOptions,
+  type ResendSlotSyncMode,
   type SlotResendContactResult,
 } from "./guard.js";
 export {

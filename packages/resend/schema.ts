@@ -31,14 +31,23 @@ CREATE TABLE IF NOT EXISTS email_suppressions (
 );
 `.trim();
 
+/**
+ * Standalone slot-only migration (`email_suppressions` and `resend_contact_slots`).
+ * Apply this alone when using `syncSlotResendContactGuarded` (`slotMode: "auto"`
+ * or `"standalone"`), `recordEmailSuppression`, and `isEmailSuppressed` without
+ * member tables.
+ */
 export const RESEND_GUARD_MIGRATION_SQL = [
   EMAIL_SUPPRESSIONS_MIGRATION_SQL,
   RESEND_CONTACT_SLOTS_MIGRATION_SQL,
 ].join("\n\n");
 
 /**
- * Reference schema for applications that track per-member Resend sync state
- * alongside `member_preferences` and `resend_contact_slots`.
+ * Combined member-sync schema (`community_members` and `member_preferences`).
+ * Apply alongside `RESEND_GUARD_MIGRATION_SQL` when using
+ * `syncResendContactGuarded`, `unsubscribeResendContact`,
+ * `reconcilePendingResendPreferences`, or shared-cap `syncSlotResendContactGuarded`
+ * (`slotMode: "auto"` or `"shared"`).
  */
 export const RESEND_MEMBER_SYNC_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS community_members (

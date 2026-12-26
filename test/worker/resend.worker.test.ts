@@ -558,3 +558,114 @@ describe("resend guard in workerd D1", () => {
     expect(row?.resend_sync_status).toBe("suppressed");
   });
 });
+
+describe("standalone slot-only resend guard in workerd D1 (#17)", () => {
+  beforeEach(async () => {
+    const db = dbHandle();
+    await db.prepare("DROP TABLE IF EXISTS member_preferences").run();
+    await db.prepare("DROP TABLE IF EXISTS community_members").run();
+    await db.prepare("DROP TABLE IF EXISTS resend_contact_slots").run();
+    await db.prepare("DROP TABLE IF EXISTS email_suppressions").run();
+    await execStatements(RESEND_GUARD_MIGRATION_SQL);
+  });
+
+  it("syncs, refreshes, reclaims expired leases, suppresses, and enforces cap without member tables", async () => {
+    const db = dbHandle();
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: "ct_standalone" }), { status: 201 });
+
+    // Default slotMode ('auto') detects standalone schema.
+    const synced = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "solo1@example.org" },
+      { contactCap: 2, now: t0, fetchImpl },
+    );
+    expect(synced).toEqual({ status: "synced", outcome: "ok" });
+
+    // Refresh existing synced slot cleanly.
+    const refreshed = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "solo1@example.org" },
+      { contactCap: 2, slotMode: "standalone", now: t0, fetchImpl },
+    );
+    expect(refreshed).toEqual({ status: "synced", outcome: "ok" });
+
+    // Suppression blocks new signup when under cap.
+    await recordEmailSuppression(db, "blocked@example.org", "user_unsubscribed", t0);
+    const suppressed = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "blocked@example.org" },
+      { contactCap: 2, slotMode: "standalone", now: t0, fetchImpl },
+    );
+    expect(suppressed).toEqual({ status: "suppressed", outcome: null });
+
+    // Expired reserving slot reclaims cleanly without querying community_members.
+    const solo2Hash = await emailSha256Hex("solo2@example.org");
+    await db
+      .prepare(
+        "INSERT INTO resend_contact_slots (email_sha256, status, claim_token, claim_expires_at, created_at, updated_at) VALUES (?, 'reserving', 'old', ?, ?, ?)",
+      )
+      .bind(solo2Hash, "2026-12-01T00:00:00.000Z", t0.toISOString(), t0.toISOString())
+      .run();
+    const reclaimed = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "solo2@example.org" },
+      { contactCap: 2, now: t0, fetchImpl },
+    );
+    expect(reclaimed).toEqual({ status: "synced", outcome: "ok" });
+
+    // At cap (2/2), cap check fires before suppression check.
+    const deferred = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "blocked@example.org" },
+      { contactCap: 2, slotMode: "standalone", now: t0, fetchImpl },
+    );
+    expect(deferred).toEqual({ status: "cap_deferred", outcome: null });
+  });
+
+  it("fails closed on explicit shared mode or partial member schema under auto mode", async () => {
+    const db = dbHandle();
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: "ct_ok" }), { status: 201 });
+
+    await expect(
+      syncSlotResendContactGuarded(
+        db,
+        TEST_ENV,
+        { email: "shared@example.org" },
+        { slotMode: "shared", now: t0, fetchImpl },
+      ),
+    ).rejects.toThrow(/community_members/);
+
+    // Partial schema (only community_members, missing member_preferences).
+    await db
+      .prepare(
+        "CREATE TABLE community_members (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, resend_synced INTEGER NOT NULL DEFAULT 0, resend_sync_status TEXT NOT NULL DEFAULT 'pending')",
+      )
+      .run();
+
+    await expect(
+      syncSlotResendContactGuarded(
+        db,
+        TEST_ENV,
+        { email: "partial@example.org" },
+        { now: t0, fetchImpl },
+      ),
+    ).rejects.toThrow(/Partial Resend member sync schema/);
+
+    const explicitStandalone = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "partial@example.org" },
+      { slotMode: "standalone", now: t0, fetchImpl },
+    );
+    expect(explicitStandalone).toEqual({ status: "synced", outcome: "ok" });
+  });
+});
