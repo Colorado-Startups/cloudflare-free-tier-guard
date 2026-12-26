@@ -13,7 +13,7 @@ import {
   type RateLimiterOptions,
 } from "./gates.js";
 import { applySecurityHeaders, jsonResponse, rpcError } from "./headers.js";
-import { stripTrailingSlashes } from "./url.js";
+import { assertSafeHttpsUrl, stripTrailingSlashes } from "./url.js";
 
 export const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = Object.freeze([
   "2025-11-25",
@@ -167,10 +167,38 @@ function createVerificationAuthGate(config: McpAuthMetadataConfig = {}): McpAuth
       throw new TypeError("bearer auth mode requires bearerSecret (>= 16 chars) or verifyBearer");
     }
   }
+  let validatedAsEndpoints: {
+    issuer?: string;
+    authorization_endpoint: string;
+    token_endpoint: string;
+    registration_endpoint?: string;
+  } | null = null;
+  let validatedAuthServers: string[] = [];
+  let validatedResourceDocumentation: string | undefined;
+
   if (mode === "oauth") {
     if (typeof config.verifyToken !== "function" && typeof config.verifySession !== "function") {
       throw new TypeError("oauth auth mode requires verifyToken and/or verifySession");
     }
+    if (hasValidAsEndpoints()) {
+      const asMeta = config.authorizationServer!;
+      validatedAsEndpoints = {
+        ...(asMeta.issuer ? { issuer: stripTrailingSlashes(assertSafeHttpsUrl(asMeta.issuer, "authorizationServer.issuer")) } : {}),
+        authorization_endpoint: assertSafeHttpsUrl(asMeta.authorization_endpoint, "authorizationServer.authorization_endpoint"),
+        token_endpoint: assertSafeHttpsUrl(asMeta.token_endpoint, "authorizationServer.token_endpoint"),
+        ...(asMeta.registration_endpoint
+          ? { registration_endpoint: assertSafeHttpsUrl(asMeta.registration_endpoint, "authorizationServer.registration_endpoint") }
+          : {}),
+      };
+    }
+    validatedAuthServers = Array.isArray(config.authorizationServers)
+      ? config.authorizationServers
+          .filter((s) => typeof s === "string" && s.trim().length > 0)
+          .map((s, i) => stripTrailingSlashes(assertSafeHttpsUrl(s, `authorizationServers[${i}]`)))
+      : [];
+    validatedResourceDocumentation = config.resourceDocumentation
+      ? assertSafeHttpsUrl(config.resourceDocumentation, "resourceDocumentation")
+      : undefined;
   }
 
   function hasValidAsEndpoints(): boolean {
@@ -185,13 +213,15 @@ function createVerificationAuthGate(config: McpAuthMetadataConfig = {}): McpAuth
   }
 
   function authorizationServerMetadata(origin: string): Record<string, unknown> | null {
-    if (mode !== "oauth" || !hasValidAsEndpoints()) return null;
+    if (mode !== "oauth" || !validatedAsEndpoints) return null;
     const asMeta = config.authorizationServer!;
     return {
-      issuer: asMeta.issuer || origin,
-      authorization_endpoint: asMeta.authorization_endpoint,
-      token_endpoint: asMeta.token_endpoint,
-      ...(asMeta.registration_endpoint ? { registration_endpoint: asMeta.registration_endpoint } : {}),
+      issuer: validatedAsEndpoints.issuer ?? stripTrailingSlashes(origin),
+      authorization_endpoint: validatedAsEndpoints.authorization_endpoint,
+      token_endpoint: validatedAsEndpoints.token_endpoint,
+      ...(validatedAsEndpoints.registration_endpoint
+        ? { registration_endpoint: validatedAsEndpoints.registration_endpoint }
+        : {}),
       response_types_supported: asMeta.response_types_supported || ["code"],
       grant_types_supported: asMeta.grant_types_supported || ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: asMeta.code_challenge_methods_supported || ["S256"],
@@ -203,10 +233,7 @@ function createVerificationAuthGate(config: McpAuthMetadataConfig = {}): McpAuth
   function protectedResourceMetadata(origin: string, mcpPath = "/mcp"): Record<string, unknown> | null {
     if (mode !== "oauth") return null;
     const asMeta = authorizationServerMetadata(origin);
-    const rawServers = Array.isArray(config.authorizationServers)
-      ? config.authorizationServers.filter((s) => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
-      : [];
-    const authServers = rawServers.length > 0 ? rawServers : asMeta ? [String(asMeta.issuer)] : [];
+    const authServers = validatedAuthServers.length > 0 ? validatedAuthServers : asMeta ? [String(asMeta.issuer)] : [];
     if (authServers.length === 0) return null;
     const cleanOrigin = originOfServer(origin);
     if (authServers.some((s) => originOfServer(s) === cleanOrigin) && !asMeta) {
@@ -219,7 +246,7 @@ function createVerificationAuthGate(config: McpAuthMetadataConfig = {}): McpAuth
       bearer_methods_supported: ["header"],
       ...(Array.isArray(config.scopesSupported) ? { scopes_supported: config.scopesSupported } : {}),
       ...(config.resourceName ? { resource_name: config.resourceName } : {}),
-      ...(config.resourceDocumentation ? { resource_documentation: config.resourceDocumentation } : {}),
+      ...(validatedResourceDocumentation ? { resource_documentation: validatedResourceDocumentation } : {}),
     };
   }
 
@@ -608,6 +635,11 @@ export function createMcpWorkerHandler(
       if ((ctx.auth as McpAuthResult | undefined)?.via === "session") {
         const csrfCheck = await checkOriginAndCsrf(request, origin, config.csrf || {});
         if (!csrfCheck.ok) return jsonResponse({ error: csrfCheck.error }, csrfCheck.status, {}, respSecurity);
+      } else if ((method === "POST" || method === "DELETE") && request.headers.has("origin")) {
+        const reqOrigin = request.headers.get("origin");
+        if (reqOrigin !== origin && !corsOrigin) {
+          return jsonResponse({ error: "invalid_origin" }, 403, {}, respSecurity);
+        }
       }
 
       if (method === "DELETE") {
@@ -647,6 +679,11 @@ export function createMcpWorkerHandler(
           );
         }
         return jsonResponse(card, 200, {}, respSecurity);
+      }
+
+      const mediaType = (request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+      if (mediaType !== "application/json") {
+        return jsonResponse({ error: "unsupported_media_type" }, 415, {}, respSecurity);
       }
 
       const bodyRead = await readBoundedBody(request, maxBodyBytes);

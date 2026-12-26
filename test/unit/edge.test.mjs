@@ -248,6 +248,35 @@ test("createMcpWorkerHandler handles protocol negotiation, schema validation, au
   });
   const selfPrm = await selfOauth(new Request("https://mcp.example.org/.well-known/oauth-protected-resource"));
   assert.equal(selfPrm.status, 404);
+
+  const badMedia = await handler(new Request("https://mcp.example.org/mcp", {
+    method: "POST",
+    headers: { authorization: "Bearer good-token", "content-type": "text/plain" },
+    body: "{}",
+  }));
+  assert.equal(badMedia.status, 415);
+  assert.equal((await badMedia.json()).error, "unsupported_media_type");
+
+  const badOrigin = await handler(new Request("https://mcp.example.org/mcp", {
+    method: "POST",
+    headers: { authorization: "Bearer good-token", "content-type": "application/json", origin: "https://evil.example" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+  }));
+  assert.equal(badOrigin.status, 403);
+  assert.equal((await badOrigin.json()).error, "invalid_origin");
+
+  assert.throws(() =>
+    createMcpWorkerHandler({
+      server: { name: "http-oauth", version: "1.0.0" },
+      auth: { mode: "oauth", authorizationServers: ["http://auth.example.org"], verifyToken: () => true },
+    }),
+  );
+  assert.throws(() =>
+    createMcpWorkerHandler({
+      server: { name: "prc-oauth", version: "1.0.0" },
+      auth: { mode: "oauth", authorizationServers: ["https://auth.example.cn"], verifyToken: () => true },
+    }),
+  );
 });
 
 test("HibernatingLinkRelay handles HMAC auth, streaming head/chunk/end, replacement, 413, 502, 504, and abort", async () => {
@@ -348,6 +377,16 @@ test("HibernatingLinkRelay handles HMAC auth, streaming head/chunk/end, replacem
     await relay.handleMessage(ws2, JSON.stringify({ type: "auth", mac: mac2 }));
     assert.equal(ws1.closeCode, 4000);
     assert.equal((await dropPromise).status, 502);
+
+    // Caller abort sends cancel to remote socket and returns 502.
+    const controller = new AbortController();
+    const abortPromise = relay.forwardRequest(
+      new Request("https://example.org/mcp", { method: "POST", body: "{}", signal: controller.signal }),
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    controller.abort();
+    assert.equal((await abortPromise).status, 502);
+    assert.ok(ws2.sent.some((m) => m.type === "cancel"));
 
     // Clean close clears any remaining timers.
     relay.handleClose(ws2);

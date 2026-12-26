@@ -157,7 +157,7 @@ export class HibernatingLinkRelay {
     this.waitMs = options.waitMs ?? DEFAULT_LINK_WAIT_MS;
     this.maxPendingHandshakes = options.maxPendingHandshakes ?? DEFAULT_MAX_PENDING_HANDSHAKES;
     this.forwardHeaders = options.forwardHeaders ?? DEFAULT_FORWARD_HEADERS;
-    this.returnHeaders = options.returnHeaders ?? DEFAULT_RETURN_HEADERS;
+    this.returnHeaders = (options.returnHeaders ?? DEFAULT_RETURN_HEADERS).map((h) => h.toLowerCase());
     this.onMessage = options.onMessage;
     this.onAuthenticated = options.onAuthenticated;
     this.onError = options.onError;
@@ -239,6 +239,7 @@ export class HibernatingLinkRelay {
       resolveHead = resolve;
       rejectHead = reject;
     });
+    head.catch(() => {});
     const call: PendingCall = {
       ws: app,
       writer: writable.getWriter(),
@@ -267,18 +268,20 @@ export class HibernatingLinkRelay {
       const { status, headers: answered } = await head;
       const outHeaders: Record<string, string> = {};
       for (const [key, val] of Object.entries(answered ?? {})) {
-        if (this.returnHeaders.includes(key.toLowerCase())) {
+        if (typeof val === "string" && this.returnHeaders.includes(key.toLowerCase())) {
           outHeaders[key] = val;
         }
       }
       return new Response(NO_BODY_STATUSES.has(status) ? null : readable, { status, headers: outHeaders });
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
-      if (call.timer !== null) {
+      request.signal?.removeEventListener("abort", onAbort);
+      if (this.pending.has(id)) {
+        this.end(id, error);
+      } else if (call.timer !== null) {
         clearTimeout(call.timer);
         call.timer = null;
       }
-      this.pending.delete(id);
       this.onError?.(`link relay call ${id} failed: ${error.message}`);
       if (error.message === "timeout") {
         return relayRpcError(504, "Remote client did not answer in time.");
@@ -365,6 +368,9 @@ export class HibernatingLinkRelay {
       (await verifyLinkNonce(this.appSecret, tag.nonce, msg.mac, this.domainPrefix));
     if (!valid) {
       ws.close(4001, "Unauthorized link socket");
+      return;
+    }
+    if (ws.readyState !== 1 || ws.deserializeAttachment()?.ok === true) {
       return;
     }
     for (const other of this.state.getWebSockets()) {
