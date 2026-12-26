@@ -4,14 +4,17 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
   BudgetExhaustedError,
+  MAX_D1_BUDGET_RESERVATION_METERS,
   ModelRefusedError,
   SPEND_COUNTERS_MIGRATION_SQL,
+  abandonedNeurons,
   createBudgetExceededResponse,
   createMeteredWorkersAiBinding,
   createWorkersAiClient,
   getD1BudgetUsed,
   reserveD1Budget,
   reserveD1BudgetAll,
+  usageNeurons,
 } from "../../packages/index.ts";
 
 interface TestBindings {
@@ -445,5 +448,139 @@ describe("atomic D1 Workers AI Neuron caps & zero-retry client (CFG-2)", () => {
     await expect(postBinding.run("@cf/openai/gpt-oss-20b", payload, { signal: postAbort.signal })).rejects.toThrow();
     expect(aiCalls).toBe(1);
     expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBeGreaterThan(0);
+  });
+
+  it("reserves 15+ meters atomically without leaking zero-valued rows on rejection (#19)", async () => {
+    const db = (env as unknown as TestBindings).DB;
+    await resetTable(db);
+
+    const fifteen = Array.from({ length: 15 }, (_, i) => ({
+      meter: `meter_${i}`,
+      period: "2026-12-26",
+      amount: i + 1,
+      limit: 100,
+    }));
+    expect(await reserveD1BudgetAll(db, fifteen)).toBe(true);
+    for (const item of fifteen) {
+      expect(await getD1BudgetUsed(db, { meter: item.meter, period: item.period })).toBe(item.amount);
+    }
+
+    // Rejected batch containing a previously missing counter leaves zero newly inserted rows.
+    const rejected = await reserveD1BudgetAll(db, [
+      { meter: "never_existed_meter", period: "2026-12-26", amount: 5, limit: 100 },
+      { meter: "meter_0", period: "2026-12-26", amount: 100, limit: 100 },
+    ]);
+    expect(rejected).toBe(false);
+    const leaked = await db
+      .prepare("SELECT COUNT(*) AS n FROM spend_counters WHERE meter = ?1")
+      .bind("never_existed_meter")
+      .first<{ n: number }>();
+    expect(leaked?.n).toBe(0);
+    expect(await getD1BudgetUsed(db, { meter: "meter_0", period: "2026-12-26" })).toBe(1);
+
+    // Exceeding MAX_D1_BUDGET_RESERVATION_METERS fails closed with zero rows inserted.
+    const tooMany = Array.from({ length: MAX_D1_BUDGET_RESERVATION_METERS + 1 }, (_, i) => ({
+      meter: `overflow_${i}`,
+      period: "2026-12-26",
+      amount: 1,
+      limit: 10,
+    }));
+    expect(await reserveD1BudgetAll(db, tooMany)).toBe(false);
+    const overflowCount = await db
+      .prepare("SELECT COUNT(*) AS n FROM spend_counters WHERE meter LIKE 'overflow_%'")
+      .first<{ n: number }>();
+    expect(overflowCount?.n).toBe(0);
+  });
+
+  it("forwards gateway and signal when allowGateway is true and rejects by default (#20)", async () => {
+    const db = (env as unknown as TestBindings).DB;
+    await resetTable(db);
+    const now = () => new Date("2026-12-26T12:00:00Z");
+    const controller = new AbortController();
+    const gateway = { id: "primary-gw", cacheTtl: 60 };
+    let seenOptions: unknown;
+    let calls = 0;
+
+    const defaultBinding = createMeteredWorkersAiBinding(
+      { async run(_m, _i, opts) { calls += 1; seenOptions = opts; return { response: "ok", usage: { neurons: 7 } }; } },
+      db,
+      { dailyNeuronCap: 9_000, now },
+    );
+    await expect(
+      defaultBinding.run("@cf/openai/gpt-oss-20b", { messages: [{ role: "user", content: "hi" }] }, { gateway, signal: controller.signal }),
+    ).rejects.toThrow(ModelRefusedError);
+    expect(calls).toBe(0);
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(0);
+
+    const gwBinding = createMeteredWorkersAiBinding(
+      { async run(_m, _i, opts) { calls += 1; seenOptions = opts; return { response: "ok", usage: { neurons: 7 } }; } },
+      db,
+      { dailyNeuronCap: 9_000, now, allowGateway: true },
+    );
+    await gwBinding.run(
+      "@cf/openai/gpt-oss-20b",
+      { messages: [{ role: "user", content: "hi" }] },
+      { gateway, signal: controller.signal },
+    );
+    expect(calls).toBe(1);
+    expect(seenOptions).toEqual({ gateway, signal: controller.signal });
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(7);
+  });
+
+  it("accounts native response SSE chunks on cancel and settles frames containing literal [DONE] (#21)", async () => {
+    const db = (env as unknown as TestBindings).DB;
+    await resetTable(db);
+    const now = () => new Date("2026-12-26T12:00:00Z");
+    const encoder = new TextEncoder();
+    const model = "@cf/openai/gpt-oss-20b";
+    const chunkText = "A".repeat(400);
+    const payload = { messages: [{ role: "user", content: "stream" }], max_tokens: 2_000 };
+
+    const nativeBinding = createMeteredWorkersAiBinding(
+      {
+        async run() {
+          return new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(`data: {"response":"${chunkText}"}\n\n`));
+            },
+          });
+        },
+      },
+      db,
+      { dailyNeuronCap: 9_000, now },
+    );
+    const stream = (await nativeBinding.run(model, payload)) as ReadableStream<Uint8Array>;
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel("client closed");
+    const expectedAbandoned = abandonedNeurons(model, payload, { frames: 1, chars: chunkText.length });
+    const usedAfterCancel = await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" });
+    expect(usedAfterCancel).toBe(expectedAbandoned);
+    expect(usedAfterCancel).toBeGreaterThan(abandonedNeurons(model, payload, { frames: 1, chars: 0 }));
+
+    await resetTable(db);
+    const doneBinding = createMeteredWorkersAiBinding(
+      {
+        async run() {
+          return new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"response":"status [DONE] ok","usage":{"neurons":19}}\n\n'));
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            },
+          });
+        },
+      },
+      db,
+      { dailyNeuronCap: 9_000, now },
+    );
+    const doneStream = (await doneBinding.run(model, payload)) as ReadableStream<Uint8Array>;
+    const dReader = doneStream.getReader();
+    while (!(await dReader.read()).done) {
+      // drain
+    }
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(
+      usageNeurons(model, { neurons: 19 }),
+    );
   });
 });

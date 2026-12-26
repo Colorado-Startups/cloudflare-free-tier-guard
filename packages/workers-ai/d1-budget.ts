@@ -130,7 +130,15 @@ export async function reserveD1Budget(
 }
 
 /**
- * Atomically reserves multiple meters inside one D1 batch.
+ * Maximum number of distinct `(meter, period)` entries accepted by a single
+ * atomic `reserveD1BudgetAll` call. Larger batches fail closed without
+ * chunking into independently committed reservations.
+ */
+export const MAX_D1_BUDGET_RESERVATION_METERS = 100;
+
+/**
+ * Atomically reserves multiple meters inside one D1 statement (1 bound JSON parameter).
+ * Evaluates missing counters as `0` and inserts/updates zero rows when the gate rejects.
  * Either every meter succeeds or none is modified.
  */
 export async function reserveD1BudgetAll(
@@ -145,7 +153,7 @@ export async function reserveD1BudgetAll(
     if (n === null || limit === null || n <= 0 || limit <= 0) {
       return false;
     }
-    const key = `${item.meter}\0${item.period}`;
+    const key = JSON.stringify([item.meter, item.period]);
     const existing = merged.get(key);
     if (existing) {
       const nextAmount = existing.amount + n;
@@ -158,6 +166,9 @@ export async function reserveD1BudgetAll(
   }
 
   const rows = [...merged.values()];
+  if (rows.length > MAX_D1_BUDGET_RESERVATION_METERS) {
+    return false;
+  }
   if (rows.some((r) => r.amount > r.limit)) {
     return false;
   }
@@ -165,51 +176,33 @@ export async function reserveD1BudgetAll(
     return reserveD1Budget(db, rows[0]!);
   }
 
-  const insertValues: string[] = [];
-  const insertBindings: unknown[] = [];
-  const gateChecks: string[] = [];
-  const gateBindings: unknown[] = [];
-  const caseClauses: string[] = [];
-  const caseBindings: unknown[] = [];
-  const whereClauses: string[] = [];
-  const whereBindings: unknown[] = [];
-
-  rows.forEach((r, i) => {
-    const base = i * 2 + 1;
-    insertValues.push(`(?${base}, ?${base + 1}, 0)`);
-    insertBindings.push(r.meter, r.period);
-  });
-
-  let p = 1;
-  for (const r of rows) {
-    gateChecks.push(
-      `EXISTS (SELECT 1 FROM spend_counters WHERE meter = ?${p} AND period = ?${p + 1} AND used + ?${p + 2} <= ?${p + 3})`,
-    );
-    gateBindings.push(r.meter, r.period, r.amount, r.limit);
-    p += 4;
-  }
-  for (const r of rows) {
-    caseClauses.push(`WHEN meter = ?${p} AND period = ?${p + 1} THEN ?${p + 2}`);
-    caseBindings.push(r.meter, r.period, r.amount);
-    p += 3;
-  }
-  for (const r of rows) {
-    whereClauses.push(`(meter = ?${p} AND period = ?${p + 1})`);
-    whereBindings.push(r.meter, r.period);
-    p += 2;
-  }
-
-  const insertSql = `INSERT OR IGNORE INTO spend_counters (meter, period, used) VALUES ${insertValues.join(", ")}`;
-  const updateSql =
-    `WITH gate AS MATERIALIZED (SELECT CASE WHEN ${gateChecks.join(" AND ")} THEN 1 ELSE 0 END AS allowed) ` +
-    `UPDATE spend_counters SET used = used + CASE ${caseClauses.join(" ")} ELSE 0 END ` +
-    `WHERE (SELECT allowed FROM gate) = 1 AND (${whereClauses.join(" OR ")}) RETURNING meter, period, used`;
+  const payload = JSON.stringify(
+    rows.map((r) => ({ m: r.meter, p: r.period, a: r.amount, l: r.limit })),
+  );
+  const reserveSql =
+    "WITH req(meter, period, amount, lim) AS (" +
+    "SELECT CAST(json_extract(value, '$.m') AS TEXT), " +
+    "CAST(json_extract(value, '$.p') AS TEXT), " +
+    "CAST(json_extract(value, '$.a') AS INTEGER), " +
+    "CAST(json_extract(value, '$.l') AS INTEGER) " +
+    "FROM json_each(?1)" +
+    "), " +
+    "gate AS MATERIALIZED (" +
+    "SELECT CASE WHEN NOT EXISTS (" +
+    "SELECT 1 FROM req r " +
+    "LEFT JOIN spend_counters s ON s.meter = r.meter AND s.period = r.period " +
+    "WHERE COALESCE(s.used, 0) > r.lim - r.amount" +
+    ") THEN 1 ELSE 0 END AS allowed" +
+    ") " +
+    "INSERT INTO spend_counters (meter, period, used) " +
+    "SELECT r.meter, r.period, r.amount FROM req r WHERE (SELECT allowed FROM gate) = 1 " +
+    "ON CONFLICT (meter, period) DO UPDATE SET used = spend_counters.used + excluded.used " +
+    "RETURNING meter, period, used";
 
   const results = await db.batch<{ meter: string; period: string; used: number }>([
-    db.prepare(insertSql).bind(...insertBindings),
-    db.prepare(updateSql).bind(...gateBindings, ...caseBindings, ...whereBindings),
+    db.prepare(reserveSql).bind(payload),
   ]);
-  const updated = results[1];
+  const updated = results[0];
   return (updated?.results?.length ?? 0) === rows.length;
 }
 
@@ -247,7 +240,7 @@ export interface StreamUsageRead {
   chars: number;
 }
 
-const DELTA_TEXT_RE = /"(?:reasoning_)?content":"((?:[^"\\]|\\.)*)"/g;
+const DELTA_TEXT_RE = /"(?:(?:reasoning_)?content|response)"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
 
 /**
  * Zero-copy SSE stream wrapper capturing usage metadata, frame count, and output chars.
@@ -268,14 +261,16 @@ export function tapSseUsage(
   let settled = false;
 
   const scan = (line: string): void => {
-    if (!line.startsWith("data:") || line.includes("[DONE]")) return;
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (payload === "[DONE]") return;
     read.frames += 1;
-    for (const match of line.matchAll(DELTA_TEXT_RE)) {
+    for (const match of payload.matchAll(DELTA_TEXT_RE)) {
       read.chars += match[1]!.length;
     }
-    if (!line.includes('"usage"')) return;
+    if (!payload.includes('"usage"')) return;
     try {
-      const frame = JSON.parse(line.replace(/^data:\s*/, "")) as { usage?: unknown } | null;
+      const frame = JSON.parse(payload) as { usage?: unknown } | null;
       if (frame?.usage && typeof frame.usage === "object") {
         read.usage = frame.usage;
       }
@@ -537,6 +532,16 @@ export function isRefusedUnbilledError(error: unknown): boolean {
   );
 }
 
+export interface WorkersAiGatewayOptions {
+  readonly id: string;
+  readonly [key: string]: unknown;
+}
+
+export interface ForwardedWorkersAiOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly gateway?: WorkersAiGatewayOptions | undefined;
+}
+
 export interface ForwardedOptionsConfig {
   readonly allowGateway?: boolean | undefined;
   readonly enforceNonPrc?: boolean | undefined;
@@ -546,7 +551,7 @@ export function forwardedWorkersAiOptions(
   model: string,
   options?: unknown,
   config: ForwardedOptionsConfig = {},
-): { signal: AbortSignal } | undefined {
+): ForwardedWorkersAiOptions | undefined {
   if (typeof model !== "string" || !model.startsWith("@cf/")) {
     throw new ModelRefusedError("model");
   }
@@ -554,14 +559,32 @@ export function forwardedWorkersAiOptions(
   if (enforceNonPrc && isExcludedWorkersAiModelId(model)) {
     throw new ModelRefusedError("prc_excluded_model");
   }
-  if (options !== undefined && options !== null && typeof options !== "object") {
+  if (options !== undefined && options !== null && (typeof options !== "object" || Array.isArray(options))) {
     throw new ModelRefusedError("options");
   }
   const record = (options ?? {}) as { gateway?: unknown; signal?: unknown };
-  if (!config.allowGateway && record.gateway !== undefined) {
-    throw new ModelRefusedError("gateway");
+  let gateway: WorkersAiGatewayOptions | undefined;
+  if (record.gateway !== undefined) {
+    if (!config.allowGateway) {
+      throw new ModelRefusedError("gateway");
+    }
+    if (
+      !isPlainRecord(record.gateway) ||
+      typeof record.gateway.id !== "string" ||
+      record.gateway.id.trim().length === 0
+    ) {
+      throw new ModelRefusedError("gateway");
+    }
+    gateway = { ...record.gateway, id: record.gateway.id };
   }
-  return record.signal instanceof AbortSignal ? { signal: record.signal } : undefined;
+  const signal = record.signal instanceof AbortSignal ? record.signal : undefined;
+  if (signal === undefined && gateway === undefined) {
+    return undefined;
+  }
+  const forwarded: { signal?: AbortSignal; gateway?: WorkersAiGatewayOptions } = {};
+  if (signal !== undefined) forwarded.signal = signal;
+  if (gateway !== undefined) forwarded.gateway = gateway;
+  return forwarded;
 }
 
 export interface WorkersAiBindingLike {

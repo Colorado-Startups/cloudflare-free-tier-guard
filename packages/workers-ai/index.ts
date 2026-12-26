@@ -52,6 +52,7 @@ export {
 
 export {
   BudgetExhaustedError,
+  MAX_D1_BUDGET_RESERVATION_METERS,
   ModelRefusedError,
   SPEND_COUNTERS_MIGRATION_SQL,
   adjustD1Budget,
@@ -69,10 +70,12 @@ export {
   type D1PreparedStatementLike,
   type D1ResultLike,
   type ForwardedOptionsConfig,
+  type ForwardedWorkersAiOptions,
   type MeteredWorkersAiOptions,
   type StreamUsageRead,
   type WaitUntil,
   type WorkersAiBindingLike,
+  type WorkersAiGatewayOptions,
 } from "./d1-budget.js";
 
 export {
