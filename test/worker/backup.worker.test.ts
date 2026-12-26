@@ -7,10 +7,12 @@ import {
   digestBody,
   dropAll,
   isEmpty,
+  measure,
   pruneRuns,
   runBackup,
   runDrill,
   runRestore,
+  summaryKey,
   userTables,
   type BackupD1DatabaseLike,
   type BackupEnv,
@@ -147,5 +149,104 @@ describe("D1 + R2 backup Workflow in workerd", () => {
     expect(pruned).toBe(1);
     const objects = await b.backupBucket.list({ prefix: "objects/" });
     expect(objects.objects.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("charges manifests, schema, row pages, and summary against R2 byte and write caps (#27)", async () => {
+    await seedSource();
+    const b = getEnv();
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+
+    // Empty source bucket + tiny byte cap fails closed before writing summary.json.
+    await deleteUnder(b.sourceBuckets.files!, "");
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-ecap", tools, {
+        sources: ["files"],
+        storageCapBytes: 10,
+      }),
+    ).rejects.toThrow("storage-cap");
+    expect(await b.backupBucket.head(summaryKey("20261201T000000Z-ecap"))).toBeNull();
+
+    // Tight write cap (2 writes cannot cover manifest + schema + 2 table pages + summary).
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-wcap", tools, {
+        sources: ["files"],
+        maxWritesPerRun: 2,
+      }),
+    ).rejects.toThrow("write-cap");
+    expect(await b.backupBucket.head(summaryKey("20261201T000000Z-wcap"))).toBeNull();
+
+    // Full backup reports exact serialized bytes across all written artifacts.
+    await clearAll();
+    await seedSource();
+    const srcSize = await measure(b.sourceBuckets.files!);
+    const backed = await runBackup(b, directStep, "20261201T000000Z-full", tools, { sources: ["files"] });
+    const backupSize = await measure(b.backupBucket);
+    expect(backed.storage.usedBytes).toBe(srcSize.bytes + backupSize.bytes);
+  });
+
+  it("backs up and restores a table with a declared non-unique rowid column across pages (#28)", async () => {
+    const b = getEnv();
+    await b.db.prepare("CREATE TABLE notes (rowid INTEGER NOT NULL, label TEXT NOT NULL)").run();
+    await b.db
+      .prepare("INSERT INTO notes (rowid, label) VALUES (1, 'a'), (1, 'b'), (1, 'c'), (2, 'd'), (2, 'e')")
+      .run();
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+    const opts = { sources: ["files"], pageSize: 2 };
+
+    const backed = await runBackup(b, directStep, "20261201T000000Z-rowid", tools, opts);
+    expect(backed.d1.rows).toBe(5);
+
+    const drill = await runDrill(b, directStep, backed.run, tools, opts);
+    expect(drill.ok).toBe(true);
+    expect(drill.d1?.restoredRows).toBe(5);
+    expect(drill.d1?.mismatched).toEqual([]);
+
+    await dropAll(b.db);
+    const restored = await runRestore(b, directStep, backed.run, ["d1"], tools, opts);
+    expect(restored.ok).toBe(true);
+    const rows = await b.db
+      .prepare("SELECT rowid, label FROM notes ORDER BY _rowid_")
+      .all<{ rowid: number; label: string }>();
+    expect(rows.results).toEqual([
+      { rowid: 1, label: "a" },
+      { rowid: 1, label: "b" },
+      { rowid: 1, label: "c" },
+      { rowid: 2, label: "d" },
+      { rowid: 2, label: "e" },
+    ]);
+
+    // Shadowing all three rowid aliases without an INTEGER PRIMARY KEY fails closed.
+    await dropAll(b.db);
+    await b.db.prepare("CREATE TABLE shadowed (rowid TEXT, _rowid_ TEXT, oid TEXT)").run();
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-shad", tools, opts),
+    ).rejects.toThrow("without-rowid");
+  });
+
+  it("refuses to publish summary.json when concurrent parent/child writes produce an orphan (#29)", async () => {
+    await seedSource();
+    const b = getEnv();
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+    const opts = { sources: ["files"] };
+
+    const racingStep: BackupStep = {
+      async do<T>(name: string, fn: () => Promise<T>): Promise<T> {
+        const res = await fn();
+        if (name === "copy table parents") {
+          // Concurrent transaction inserts parent(3) and child('c2', 3) between table reads.
+          await b.db.batch([
+            b.db.prepare("INSERT INTO parents (id, title) VALUES (3, 'Gamma')"),
+            b.db.prepare("INSERT INTO children (id, parent_id, payload) VALUES ('c2', 3, ?)").bind(new Uint8Array([9])),
+          ]);
+        }
+        return res;
+      },
+    };
+
+    await expect(
+      runBackup(b, racingStep, "20261201T000000Z-race", tools, opts),
+    ).rejects.toThrow("inconsistent-snapshot");
+    expect(await b.backupBucket.head(summaryKey("20261201T000000Z-race"))).toBeNull();
+    await expect(runDrill(b, directStep, "20261201T000000Z-race", tools, opts)).rejects.toThrow("no-run");
   });
 });

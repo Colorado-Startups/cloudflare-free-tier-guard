@@ -52,6 +52,7 @@ export const BACKUP_ERROR_CODES = [
   "bad-run",
   "copy-without-hash",
   "derived-table",
+  "inconsistent-snapshot",
   "key-too-long",
   "manifest-missing",
   "no-run",
@@ -228,6 +229,10 @@ export function hex(bytes: ArrayBuffer | ArrayBufferView): string {
       ? new Uint8Array(bytes)
       : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return Array.from(view, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function utf8ByteLength(text: string): number {
+  return encoder.encode(text).byteLength;
 }
 
 export async function sha256Hex(text: string): Promise<string> {
