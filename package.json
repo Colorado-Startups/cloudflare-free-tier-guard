@@ -1,0 +1,47 @@
+{
+  "name": "@colorado-startups/cloudflare-free-tier-guard",
+  "version": "0.1.0",
+  "description": "Zero-dollar Cloudflare Free Tier guardrails for startups: atomic D1 Workers AI Neuron caps, Resend 950-contact cap and suppression sync, automated D1+R2 backup and restore drills, and hardened MCP/A2A Workers.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/packages/core/index.d.ts",
+      "default": "./dist/packages/core/index.js"
+    },
+    "./core": {
+      "types": "./dist/packages/core/index.d.ts",
+      "default": "./dist/packages/core/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md",
+    "THREAT-MODEL.md",
+    "llms.txt"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Colorado-Startups/cloudflare-free-tier-guard.git"
+  },
+  "scripts": {
+    "check:dashes": "node tools/check-dashes.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "test:unit": "node --test \"test/unit/*.test.mjs\"",
+    "test:worker": "vitest run",
+    "test": "npm run test:unit && npm run test:worker"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.11.2",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.173.0"
+  }
+}

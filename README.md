@@ -1,2 +1,80 @@
 # cloudflare-free-tier-guard
-Zero-dollar Cloudflare Free Tier guardrails for startups: atomic D1 Workers AI Neuron caps, Resend 950-contact cap and suppression sync, automated D1+R2 backup and restore drills, and hardened MCP/A2A Workers. Apache-2.0.
+
+Zero-dollar (`$0`) Cloudflare Free Tier guardrails for startups (`Apache-2.0`): strict fail-closed budget caps, zero-dependency `workerd` compatibility harness, and upcoming Workers AI Neuron caps, Resend 950-contact lease guards, D1+R2 backup/restore drills, and hardened MCP/A2A edge routing.
+
+```mermaid
+flowchart LR
+  REQ["Incoming Request"] --> CAP["Fail-Closed Budget Guard<br/>evaluateFreeTierCap()"]
+  CAP -->|"projected <= cap"| OK["Proceed inside $0 tier"]
+  CAP -->|"projected > cap"| STOP["HTTP 429 JSON<br/>no-store, nosniff, Retry-After"]
+```
+
+## Free-Tier Guardrails Targeted
+
+| Resource | Free-Tier Limit | Safety Cap / Rule | Planned Module |
+| --- | --- | --- | --- |
+| Workers AI | `10,000` Neurons / day (`00:00` UTC reset) | Atomic D1 reservation, zero retries, HTTP `429` | `CFG-2` |
+| Workers | `100,000` req / day, `10` ms CPU | Zero runtime dependencies, zero `node:*` imports | `CFG-1` |
+| D1 Database | `5` GB storage, `5M` reads/day, `100k` writes/day | Single-statement atomic guards and paginated dumps | `CFG-2`, `CFG-4` |
+| R2 Storage | `10` GB storage, `1M` Class A / month | `9` GB safe cap, `100k` Class A safe cap, SHA-256 restore drill | `CFG-4` |
+| Resend Contacts | `1,000` contacts max | `950` safe cap, `60`s expiring leases, SHA-256 suppression ledger | `CFG-3` |
+| MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, hibernating WS relay | `CFG-5` |
+
+## What Ships Now (`CFG-1`)
+
+| Export / File | Purpose |
+| --- | --- |
+| `CLOUDFLARE_FREE_TIER_LIMITS` | Deeply frozen Workers AI, Workers, D1, and R2 free-tier constants and safe caps |
+| `RESEND_FREE_TIER_LIMITS` | Deeply frozen `950`-contact cap, `60`s lease, and send limits |
+| `evaluateFreeTierCap({ used, requested, cap })` | Fail-closed safe-integer budget evaluator returning `{ allowed, remaining, status: 200 \| 429 }` |
+| `createBudgetExceededResponse(resource, options?)` | Hardened HTTP `429` JSON response (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, optional `Retry-After`) |
+| `checkWorkerdRuntimeCompatibility()` | Verifies Web Standard globals (`crypto.subtle`, `Headers`, `Request`, `Response`, `URL`) |
+| `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
+
+## Quickstart
+
+```ts
+import {
+  CLOUDFLARE_FREE_TIER_LIMITS,
+  createBudgetExceededResponse,
+  evaluateFreeTierCap,
+} from "@colorado-startups/cloudflare-free-tier-guard";
+
+const check = evaluateFreeTierCap({
+  used: 9_900,
+  requested: 150,
+  cap: CLOUDFLARE_FREE_TIER_LIMITS.workersAi.neuronsPerDay,
+});
+
+if (!check.allowed) {
+  return createBudgetExceededResponse("workers_ai_neurons", {
+    retryAfterSeconds: 60,
+  });
+}
+```
+
+## Roadmap ([Board #57](https://github.com/orgs/Colorado-Startups/projects/57))
+
+| Card | Milestone | Status |
+| --- | --- | --- |
+| `CFG-1` | Bootstrap repo, SEO/AEO docs, core budget guards, and zero-dep `workerd` CI harness | In PR |
+| `CFG-2` | Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, and zero-retry `env.AI` client | Todo |
+| `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Todo |
+| `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Todo |
+| `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Todo |
+
+## Local Checks
+
+```bash
+npm run check:dashes
+npm run typecheck
+npm run build
+npm run test:unit
+npm run test:worker
+```
+
+## Security & License
+
+- Apache-2.0 (`LICENSE`).
+- Zero runtime dependencies, zero brand assets, zero secrets in Git.
+- See [`SECURITY.md`](SECURITY.md) and [`THREAT-MODEL.md`](THREAT-MODEL.md).
