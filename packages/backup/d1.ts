@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+// D1 backup and restore helpers: schema inspection, FK-ordered paging in rowid
+// order, BLOB base64 round-trip encoding, and deterministic per-table SHA-256 hashes.
+// Zero node:* imports: compatible with Cloudflare Workers (workerd) and Node >=24.
+
+import {
+  BackupError,
+  DEFAULT_BACKUP_POLICY,
+  SQL_IDENTIFIER_RE,
+  linesText,
+  rollUp,
+  sha256Hex,
+} from "./layout.js";
+
+export interface BackupD1Result<T = unknown> {
+  readonly results?: readonly T[] | undefined;
+}
+
+export interface BackupD1PreparedStatementLike {
+  bind(...values: unknown[]): BackupD1PreparedStatementLike;
+  all<T = unknown>(): Promise<BackupD1Result<T>>;
+  raw<T = unknown[]>(): Promise<T[]>;
+  run(): Promise<unknown>;
+}
+
+export interface BackupD1DatabaseLike {
+  prepare(query: string): BackupD1PreparedStatementLike;
+  batch<T = unknown>(statements: BackupD1PreparedStatementLike[]): Promise<BackupD1Result<T>[]>;
+}
+
+export interface SchemaEntry {
+  readonly type: string;
+  readonly name: string;
+  readonly table: string;
+  readonly sql: string;
+}
+
+export interface TablePlan {
+  readonly name: string;
+  readonly columns: readonly string[];
+  readonly rowidAlias: string | null;
+  readonly derived: boolean;
+}
+
+export interface Schema {
+  readonly entries: readonly SchemaEntry[];
+  readonly tables: readonly TablePlan[];
+}
+
+export interface D1Options {
+  readonly derivedTables?: readonly string[] | undefined;
+  readonly markerTable?: string | undefined;
+  readonly pageSize?: number | undefined;
+}
+
+const FTS5_SHADOWS = ["_data", "_idx", "_content", "_docsize", "_config"] as const;
+const MAX_PARAMS = 100;
+const BATCH_SIZE = 50;
+
+interface MasterRow {
+  type: string;
+  name: string;
+  tbl_name: string;
+  sql: string | null;
+}
+
+export function quoteSqlIdentifier(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+export function assertValidMarkerTable(markerTable: string): string {
+  if (typeof markerTable !== "string" || !SQL_IDENTIFIER_RE.test(markerTable)) {
+    throw new BackupError("bad-config", "markerTable must match /^[a-z_][a-z0-9_]{0,63}$/i");
+  }
+  return markerTable;
+}
+
+const isInternal = (name: string): boolean => name.startsWith("_cf_") || name.startsWith("sqlite_");
+const isVirtual = (sql: string): boolean => /^\s*CREATE\s+VIRTUAL\s+TABLE/i.test(sql);
+
+async function readMaster(db: BackupD1DatabaseLike): Promise<MasterRow[]> {
+  const res = await db
+    .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid")
+    .all<MasterRow>();
+  return [...(res.results ?? [])];
+}
+
+function shadowsOf(rows: readonly MasterRow[]): Set<string> {
+  const virtual = rows.filter((row) => row.type === "table" && row.sql !== null && isVirtual(row.sql));
+  return new Set(virtual.flatMap((row) => FTS5_SHADOWS.map((suffix) => `${row.name}${suffix}`)));
+}
+
+async function ownEntries(db: BackupD1DatabaseLike): Promise<SchemaEntry[]> {
+  const rows = await readMaster(db);
+  const shadows = shadowsOf(rows);
+  return rows
+    .filter(
+      (row) => row.sql !== null && !isInternal(row.name) && !isInternal(row.tbl_name) && !shadows.has(row.name),
+    )
+    .map((row) => ({ type: row.type, name: row.name, table: row.tbl_name, sql: row.sql! }));
+}
+
+async function parentsOf(db: BackupD1DatabaseLike, table: string): Promise<string[]> {
+  const res = await db
+    .prepare('SELECT DISTINCT "table" AS parent FROM pragma_foreign_key_list(?1)')
+    .bind(table)
+    .all<{ parent: string }>();
+  return (res.results ?? []).map((row) => row.parent);
+}
+
+function parentsFirst(names: readonly string[], parents: ReadonlyMap<string, readonly string[]>): string[] {
+  const byLower = new Map(names.map((name) => [name.toLowerCase(), name]));
+  const ordered: string[] = [];
+  const placed = new Set<string>();
+  const visit = (name: string, path: Set<string>): void => {
+    if (placed.has(name) || path.has(name)) return;
+    path.add(name);
+    for (const parent of parents.get(name) ?? []) {
+      const known = byLower.get(parent.toLowerCase());
+      if (known && known !== name) visit(known, path);
+    }
+    placed.add(name);
+    ordered.push(name);
+  };
+  for (const name of names) visit(name, new Set());
+  return ordered;
+}
+
+/** Reads the database schema, excluding internal tables, FTS5 shadow tables, and the marker table. */
+export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {}): Promise<Schema> {
+  const derivedTables = opts.derivedTables ?? DEFAULT_BACKUP_POLICY.derivedTables;
+  const markerTable = assertValidMarkerTable(opts.markerTable ?? DEFAULT_BACKUP_POLICY.markerTable);
+  const entries = (await ownEntries(db)).filter((entry) => entry.name !== markerTable);
+  const plans = new Map<string, TablePlan>();
+  const parents = new Map<string, string[]>();
+
+  for (const table of entries.filter((entry) => entry.type === "table")) {
+    if (/WITHOUT\s+ROWID/i.test(table.sql)) {
+      throw new BackupError("without-rowid", "a table has no rowid, which the backup pages by");
+    }
+    const virtual = isVirtual(table.sql);
+    if (virtual && !derivedTables.includes(table.name)) {
+      throw new BackupError("unknown-virtual-table", "a virtual table has no backup rule (derivedTables)");
+    }
+    const derived = derivedTables.includes(table.name);
+    if (derived) {
+      plans.set(table.name, { name: table.name, columns: [], rowidAlias: null, derived });
+      continue;
+    }
+    const infoRes = await db
+      .prepare("SELECT name, type, pk FROM pragma_table_info(?1)")
+      .bind(table.name)
+      .all<{ name: string; type: string; pk: number }>();
+    const info = infoRes.results ?? [];
+    const keys = info.filter((column) => column.pk > 0);
+    const rowidAlias = keys.length === 1 && keys[0]!.type.toUpperCase() === "INTEGER" ? keys[0]!.name : null;
+    plans.set(table.name, {
+      name: table.name,
+      columns: info.map((column) => column.name),
+      rowidAlias,
+      derived,
+    });
+    parents.set(table.name, await parentsOf(db, table.name));
+  }
+
+  return {
+    entries,
+    tables: parentsFirst([...plans.keys()], parents).map((name) => plans.get(name)!),
+  };
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** Encodes a SQLite column value as JSON (`Uint8Array`/BLOB -> `{ $b: base64 }`). */
+export function encodeValue(value: unknown): unknown {
+  if (value === null || typeof value === "string" || typeof value === "number") return value;
+  if (value instanceof ArrayBuffer) return { $b: toBase64(new Uint8Array(value)) };
+  if (ArrayBuffer.isView(value)) {
+    return { $b: toBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) };
+  }
+  if (Array.isArray(value)) return { $b: toBase64(Uint8Array.from(value as number[])) };
+  throw new BackupError("unknown-value", "a column holds a value the backup cannot copy");
+}
+
+/** Decodes a column value previously encoded by `encodeValue`. */
+export function decodeValue(value: unknown): unknown {
+  if (value !== null && typeof value === "object") {
+    const blob = (value as { $b?: unknown }).$b;
+    if (typeof blob !== "string") throw new BackupError("bad-row", "a copied row holds an unknown value");
+    return Uint8Array.from(atob(blob), (char) => char.charCodeAt(0));
+  }
+  return value;
+}
+
+export interface DumpedTable {
+  readonly rows: number;
+  readonly pages: number;
+  readonly hash: string;
+}
+
+/** Reads a table in rowid order, `pageSize` rows at a time, rolling up SHA-256 hashes per page. */
+export async function dumpTable(
+  db: BackupD1DatabaseLike,
+  plan: TablePlan,
+  onPage?: (text: string, page: number) => Promise<void>,
+  pageSize: number = DEFAULT_BACKUP_POLICY.pageSize,
+): Promise<DumpedTable> {
+  if (plan.derived) throw new BackupError("derived-table", "a derived table is rebuilt, never copied");
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
+    throw new BackupError("bad-config", "pageSize must be a positive safe integer");
+  }
+  const select = `SELECT rowid AS "__rowid", ${plan.columns.map(quoteSqlIdentifier).join(", ")} FROM ${quoteSqlIdentifier(plan.name)}`;
+  const hashes: string[] = [];
+  let rows = 0;
+  let last: number | null = null;
+  for (;;) {
+    const statement: BackupD1PreparedStatementLike =
+      last === null
+        ? db.prepare(`${select} ORDER BY rowid LIMIT ${pageSize}`)
+        : db.prepare(`${select} WHERE rowid > ?1 ORDER BY rowid LIMIT ${pageSize}`).bind(last);
+    const got = await statement.raw<unknown[]>();
+    if (got.length === 0) break;
+    const text = linesText(got.map((row) => row.map(encodeValue)));
+    hashes.push(await sha256Hex(text));
+    await onPage?.(text, hashes.length - 1);
+    rows += got.length;
+    last = Number(got[got.length - 1]![0]);
+    if (got.length < pageSize) break;
+  }
+  return { rows, pages: hashes.length, hash: await rollUp(hashes) };
+}
+
+/** Creates tables in creation order, empty. */
+export async function createTables(db: BackupD1DatabaseLike, entries: readonly SchemaEntry[]): Promise<void> {
+  const tables = entries.filter((entry) => entry.type === "table");
+  for (let i = 0; i < tables.length; i += BATCH_SIZE) {
+    await db.batch(tables.slice(i, i + BATCH_SIZE).map((entry) => db.prepare(entry.sql)));
+  }
+}
+
+/** Creates indexes, triggers, and views after rows are inserted so triggers do not fire on restored rows. */
+export async function createRest(db: BackupD1DatabaseLike, entries: readonly SchemaEntry[]): Promise<void> {
+  const rest = entries.filter((entry) => entry.type !== "table");
+  for (let i = 0; i < rest.length; i += BATCH_SIZE) {
+    await db.batch(rest.slice(i, i + BATCH_SIZE).map((entry) => db.prepare(entry.sql)));
+  }
+}
+
+/** Inserts one backed-up NDJSON page with original rowids preserved and deferred foreign keys. */
+export async function restoreRows(db: BackupD1DatabaseLike, plan: TablePlan, text: string): Promise<number> {
+  const rows = text
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => (JSON.parse(line) as unknown[]).map(decodeValue));
+  const columns = plan.rowidAlias ? plan.columns : ["rowid", ...plan.columns];
+  const perStatement = Math.floor(MAX_PARAMS / columns.length);
+  if (perStatement < 1) {
+    throw new BackupError("too-many-columns", "a table has more columns than one D1 query can bind");
+  }
+  const statements: BackupD1PreparedStatementLike[] = [];
+  for (let i = 0; i < rows.length; i += perStatement) {
+    const chunk = rows.slice(i, i + perStatement);
+    const tuple = `(${columns.map(() => "?").join(", ")})`;
+    const values = chunk.flatMap((row) => {
+      if (row.length !== plan.columns.length + 1) {
+        throw new BackupError("bad-row", "a copied row has the wrong number of values");
+      }
+      return plan.rowidAlias ? row.slice(1) : row;
+    });
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO ${quoteSqlIdentifier(plan.name)} (${columns.map(quoteSqlIdentifier).join(", ")}) VALUES ${chunk.map(() => tuple).join(", ")}`,
+        )
+        .bind(...values),
+    );
+  }
+  for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+    await db.batch([db.prepare("PRAGMA defer_foreign_keys = true"), ...statements.slice(i, i + BATCH_SIZE)]);
+  }
+  return rows.length;
+}
+
+/** Lists non-internal user tables. */
+export async function userTables(db: BackupD1DatabaseLike): Promise<string[]> {
+  const rows = await readMaster(db);
+  return rows.filter((row) => row.type === "table" && !isInternal(row.name)).map((row) => row.name);
+}
+
+/** Drops every non-internal view and table, children first. Returns how many tables were dropped. */
+export async function dropAll(db: BackupD1DatabaseLike): Promise<number> {
+  const rows = (await readMaster(db)).filter((row) => !isInternal(row.name));
+  const shadows = shadowsOf(rows);
+  const tables = rows.filter((row) => row.type === "table" && !shadows.has(row.name)).map((row) => row.name);
+  const parents = new Map<string, string[]>();
+  for (const table of tables) {
+    const row = rows.find((candidate) => candidate.name === table)!;
+    if (row.sql === null || !isVirtual(row.sql)) parents.set(table, await parentsOf(db, table));
+  }
+  const statements = [
+    db.prepare("PRAGMA defer_foreign_keys = true"),
+    ...rows
+      .filter((row) => row.type === "view")
+      .map((row) => db.prepare(`DROP VIEW IF EXISTS ${quoteSqlIdentifier(row.name)}`)),
+    ...parentsFirst(tables, parents)
+      .reverse()
+      .map((table) => db.prepare(`DROP TABLE IF EXISTS ${quoteSqlIdentifier(table)}`)),
+  ];
+  if (statements.length > 1) await db.batch(statements);
+  return tables.length;
+}

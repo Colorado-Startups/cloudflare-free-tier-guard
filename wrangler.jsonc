@@ -8,12 +8,25 @@
       "binding": "DB",
       "database_name": "cloudflare-free-tier-guard-test-db",
       "database_id": "00000000-0000-0000-0000-000000000000"
+    },
+    {
+      "binding": "SCRATCH_DB",
+      "database_name": "cloudflare-free-tier-guard-scratch-db",
+      "database_id": "00000000-0000-0000-0000-000000000001"
     }
   ],
   "r2_buckets": [
     {
+      "binding": "SOURCE_BUCKET",
+      "bucket_name": "cloudflare-free-tier-guard-test-source"
+    },
+    {
       "binding": "BACKUP_BUCKET",
       "bucket_name": "cloudflare-free-tier-guard-test-backups"
+    },
+    {
+      "binding": "SCRATCH_BUCKET",
+      "bucket_name": "cloudflare-free-tier-guard-test-scratch"
     }
   ]
 }
