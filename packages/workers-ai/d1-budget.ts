@@ -5,8 +5,10 @@
 import { isExcludedWorkersAiModelId } from "./catalog.js";
 import {
   DEFAULT_SAFE_DAILY_NEURON_CAP,
+  IMAGE_MODEL_NEURON_RATES,
   WORKERS_AI_FREE_NEURONS,
   abandonedNeurons,
+  responseUsageNeurons,
   secondsUntilUtcMidnight,
   usageNeurons,
   utcDayPeriod,
@@ -322,13 +324,156 @@ export function tapSseUsage(
   });
 }
 
+const REFUSED_UNBILLED_CODES = new Set([3006, 3036, 3040, 3042, 5016]);
+const MAX_IMAGE_MULTIPART_BYTES = 65_536;
+const ALLOWED_IMAGE_MULTIPART_FIELDS = new Set([
+  "prompt",
+  "width",
+  "height",
+  "steps",
+  "seed",
+  "guidance",
+  "negative_prompt",
+]);
+
+function abortErrorFromSignal(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const message =
+    typeof signal.reason === "string" && signal.reason.trim()
+      ? signal.reason
+      : "The operation was aborted.";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+async function readBoundedStreamBytes(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel("multipart payload too large").catch(() => undefined);
+        throw new ModelRefusedError("unbounded_multipart");
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined);
+    throw err;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+async function inspectImageMultipart(
+  model: string,
+  input: unknown,
+): Promise<{ hold: number; forwardInput: unknown; cancelForward: () => Promise<void> } | null> {
+  if (!Object.hasOwn(IMAGE_MODEL_NEURON_RATES, model) || !isPlainRecord(input)) {
+    return null;
+  }
+  if (!("multipart" in input) || input.multipart === undefined) {
+    return null;
+  }
+  for (const key of Object.keys(input)) {
+    if (key !== "multipart" && input[key] !== undefined) {
+      throw new ModelRefusedError(`Workers AI image payload field "${key}" cannot be combined with multipart`);
+    }
+  }
+  const multipart = input.multipart;
+  if (!isPlainRecord(multipart)) {
+    throw new ModelRefusedError("Workers AI image multipart payload must be a plain object");
+  }
+  const body = multipart.body;
+  const contentType = multipart.contentType;
+  if (
+    typeof ReadableStream === "undefined" ||
+    !(body instanceof ReadableStream) ||
+    typeof contentType !== "string" ||
+    !/^multipart\/form-data\b/i.test(contentType.trim())
+  ) {
+    throw new ModelRefusedError("Workers AI image multipart payload must contain a ReadableStream and multipart/form-data contentType");
+  }
+
+  const [inspectStream, forwardStream] = (body as ReadableStream<Uint8Array>).tee();
+  const cancelForward = async (): Promise<void> => {
+    await forwardStream.cancel().catch(() => undefined);
+  };
+
+  try {
+    const bytes = await readBoundedStreamBytes(inspectStream, MAX_IMAGE_MULTIPART_BYTES);
+    const formData = await new Response(bytes, { headers: { "content-type": contentType } }).formData();
+    const fields: Record<string, string> = {};
+    for (const [key, value] of formData.entries()) {
+      if (!ALLOWED_IMAGE_MULTIPART_FIELDS.has(key)) {
+        throw new ModelRefusedError(`Workers AI image multipart field "${key}" is not allowed`);
+      }
+      if (typeof value !== "string") {
+        throw new ModelRefusedError(`Workers AI image multipart field "${key}" cannot be binary`);
+      }
+      if (Object.hasOwn(fields, key)) {
+        throw new ModelRefusedError(`Workers AI image multipart field "${key}" must not repeat`);
+      }
+      fields[key] = value;
+    }
+    const prompt = fields.prompt;
+    if (typeof prompt !== "string" || !prompt.trim()) {
+      throw new ModelRefusedError("Workers AI image multipart prompt must be a non-empty string");
+    }
+    const parseOptDim = (raw: string | undefined, label: string): number | undefined => {
+      if (raw === undefined) return undefined;
+      if (!/^\d+$/.test(raw)) {
+        throw new ModelRefusedError(`Workers AI image multipart ${label} must be a positive integer`);
+      }
+      const n = Number(raw);
+      if (!Number.isSafeInteger(n) || n <= 0) {
+        throw new ModelRefusedError(`Workers AI image multipart ${label} must be a positive integer`);
+      }
+      return n;
+    };
+    const hold = worstCaseNeurons(model, {
+      prompt,
+      width: parseOptDim(fields.width, "width"),
+      height: parseOptDim(fields.height, "height"),
+    });
+    return {
+      hold,
+      forwardInput: { ...input, multipart: { body: forwardStream, contentType } },
+      cancelForward,
+    };
+  } catch (err) {
+    await cancelForward();
+    if (err instanceof ModelRefusedError) throw err;
+    throw new ModelRefusedError(err instanceof Error ? err.message : "invalid_multipart");
+  }
+}
+
 /**
  * True only when a Workers AI error was refused before execution (no Neurons billed).
  * 5xx, timeouts, aborts, and unknown errors return false so worst-case holds stay intact.
  */
 export function isRefusedUnbilledError(error: unknown): boolean {
   if (error && typeof error === "object") {
-    const record = error as { status?: unknown; statusCode?: unknown; name?: unknown };
+    const record = error as { status?: unknown; statusCode?: unknown; name?: unknown; code?: unknown; errors?: unknown };
     if (typeof record.status === "number" && record.status >= 500) return false;
     if (typeof record.statusCode === "number" && record.statusCode >= 500) return false;
     if (record.name === "TimeoutError" || record.name === "AbortError") return false;
@@ -337,7 +482,18 @@ export function isRefusedUnbilledError(error: unknown): boolean {
   if (/TimeoutError|AbortError|timed?\s*out|\b5\d{2}\b/i.test(text)) {
     return false;
   }
-  return /\b(?:3036|3040|400|401|403|404|405|409|413|415|422|429)\b|capacity|too many requests|rate.?limit/i.test(text);
+  if (error && typeof error === "object") {
+    const record = error as { code?: unknown; errors?: unknown };
+    if (typeof record.code === "number" && REFUSED_UNBILLED_CODES.has(record.code)) return true;
+    if (Array.isArray(record.errors)) {
+      for (const entry of record.errors) {
+        if (entry && typeof entry === "object" && typeof (entry as { code?: unknown }).code === "number") {
+          if (REFUSED_UNBILLED_CODES.has((entry as { code: number }).code)) return true;
+        }
+      }
+    }
+  }
+  return /\b(?:3006|3036|3040|3042|5016|400|401|403|404|405|409|413|415|422|429)\b|capacity|too many requests|rate.?limit/i.test(text);
 }
 
 export interface ForwardedOptionsConfig {
@@ -405,13 +561,26 @@ export function createMeteredWorkersAiBinding(
   return {
     async run(model: string, input: unknown, callOptions?: unknown): Promise<unknown> {
       const forward = forwardedWorkersAiOptions(model, callOptions, forwardConfig);
+      if (forward?.signal?.aborted) {
+        throw abortErrorFromSignal(forward.signal);
+      }
       const current = now();
       const period = utcDayPeriod(current);
+      const multipart = await inspectImageMultipart(model, input);
       let hold: number;
-      try {
-        hold = worstCaseNeurons(model, input);
-      } catch (err) {
-        throw new ModelRefusedError(err instanceof Error ? err.message : "unbounded_payload");
+      const forwardInput = multipart ? multipart.forwardInput : input;
+      if (multipart) {
+        hold = multipart.hold;
+      } else {
+        try {
+          hold = worstCaseNeurons(model, input);
+        } catch (err) {
+          throw new ModelRefusedError(err instanceof Error ? err.message : "unbounded_payload");
+        }
+      }
+      if (forward?.signal?.aborted) {
+        await multipart?.cancelForward();
+        throw abortErrorFromSignal(forward.signal);
       }
       const reserved = await reserveD1Budget(db, {
         meter,
@@ -420,6 +589,7 @@ export function createMeteredWorkersAiBinding(
         limit: dailyNeuronCap,
       });
       if (!reserved) {
+        await multipart?.cancelForward();
         throw new BudgetExhaustedError({
           meter,
           period,
@@ -428,10 +598,19 @@ export function createMeteredWorkersAiBinding(
           retryAfterSeconds: secondsUntilUtcMidnight(current),
         });
       }
+      if (forward?.signal?.aborted) {
+        await multipart?.cancelForward();
+        const release = adjustD1Budget(db, { meter, period, delta: -hold }).catch((settleErr: unknown) => {
+          console.error("spend_release_failed", settleErr instanceof Error ? settleErr.name : typeof settleErr);
+        });
+        waitUntil?.(release);
+        await release;
+        throw abortErrorFromSignal(forward.signal);
+      }
 
       let result: unknown;
       try {
-        result = forward ? await ai.run(model, input, forward) : await ai.run(model, input);
+        result = forward ? await ai.run(model, forwardInput, forward) : await ai.run(model, forwardInput);
       } catch (err) {
         if (isRefusedUnbilledError(err)) {
           await adjustD1Budget(db, { meter, period, delta: -hold }).catch((settleErr: unknown) => {
@@ -449,7 +628,11 @@ export function createMeteredWorkersAiBinding(
         }
       };
 
-      if (typeof ReadableStream !== "undefined" && result instanceof ReadableStream) {
+      if (
+        typeof ReadableStream !== "undefined" &&
+        result instanceof ReadableStream &&
+        !Object.hasOwn(IMAGE_MODEL_NEURON_RATES, model)
+      ) {
         return tapSseUsage(
           result as ReadableStream<Uint8Array>,
           {
@@ -460,8 +643,7 @@ export function createMeteredWorkersAiBinding(
         );
       }
 
-      const usage = (result as { usage?: unknown } | null)?.usage ?? null;
-      await settleTo(usageNeurons(model, usage));
+      await settleTo(responseUsageNeurons(model, result));
       return result;
     },
   };
