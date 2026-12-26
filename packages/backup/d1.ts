@@ -11,6 +11,7 @@ import {
   rollUp,
   sha256Hex,
   tablePageKey,
+  type SequenceRecord,
   type TableRecord,
 } from "./layout.js";
 import type { BackupR2BucketLike } from "./r2.js";
@@ -732,6 +733,93 @@ export async function userTables(db: BackupD1DatabaseLike): Promise<string[]> {
   return rows.filter((row) => row.type === "table" && !isInternal(row.name)).map((row) => row.name);
 }
 
+/**
+ * Reads `sqlite_sequence` high-water marks for `AUTOINCREMENT` tables,
+ * excluding internal tables, the marker table, and any table outside
+ * `allowedTables` (when supplied).
+ */
+export async function readSequences(
+  db: BackupD1DatabaseLike,
+  opts: { readonly markerTable?: string | undefined; readonly allowedTables?: readonly string[] | undefined } = {},
+): Promise<SequenceRecord[]> {
+  const markerTable =
+    opts.markerTable !== undefined ? assertValidMarkerTable(opts.markerTable) : DEFAULT_BACKUP_POLICY.markerTable;
+  const present = await db
+    .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'")
+    .all<{ present: number }>();
+  if ((present.results ?? []).length === 0) {
+    return [];
+  }
+  const allowedLower =
+    opts.allowedTables !== undefined ? new Set(opts.allowedTables.map((name) => name.toLowerCase())) : null;
+  const res = await db.prepare("SELECT name, seq FROM sqlite_sequence ORDER BY name").all<{ name: unknown; seq: unknown }>();
+  const merged = new Map<string, number>();
+  for (const row of res.results ?? []) {
+    if (typeof row.name !== "string" || row.name.length === 0) continue;
+    if (isInternal(row.name) || row.name === markerTable) continue;
+    if (allowedLower !== null && !allowedLower.has(row.name.toLowerCase())) continue;
+    if (typeof row.seq !== "number" || !Number.isSafeInteger(row.seq)) {
+      throw new BackupError("bad-row", "sqlite_sequence value must be a safe integer");
+    }
+    const prev = merged.get(row.name);
+    merged.set(row.name, prev === undefined ? row.seq : Math.max(prev, row.seq));
+  }
+  return [...merged.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, seq]) => ({ name, seq }));
+}
+
+/**
+ * Restores `sqlite_sequence` high-water marks using `DELETE` + `INSERT` in
+ * `db.batch` (since `sqlite_sequence` has no primary key or unique constraint).
+ */
+export async function restoreSequences(
+  db: BackupD1DatabaseLike,
+  sequences: readonly SequenceRecord[],
+): Promise<void> {
+  if (sequences.length === 0) return;
+  for (const entry of sequences) {
+    if (
+      typeof entry.name !== "string" ||
+      entry.name.length === 0 ||
+      isInternal(entry.name) ||
+      typeof entry.seq !== "number" ||
+      !Number.isSafeInteger(entry.seq)
+    ) {
+      throw new BackupError("bad-row", "invalid sqlite_sequence record");
+    }
+  }
+  const present = await db
+    .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'")
+    .all<{ present: number }>();
+  if ((present.results ?? []).length === 0) {
+    throw new BackupError("bad-row", "target database has no sqlite_sequence table for recorded sequences");
+  }
+  const statements: BackupD1PreparedStatementLike[] = [];
+  for (const entry of sequences) {
+    statements.push(
+      db.prepare("DELETE FROM sqlite_sequence WHERE name = ?1").bind(entry.name),
+      db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)").bind(entry.name, entry.seq),
+    );
+  }
+  for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+    await db.batch(statements.slice(i, i + BATCH_SIZE));
+  }
+}
+
+/** Returns sorted table names whose `sqlite_sequence` value differs between `expected` and `actual`. */
+export function diffSequences(
+  expected: readonly SequenceRecord[],
+  actual: readonly SequenceRecord[],
+): string[] {
+  const expectedMap = new Map(expected.map((entry) => [entry.name, entry.seq]));
+  const actualMap = new Map(actual.map((entry) => [entry.name, entry.seq]));
+  const names = new Set([...expectedMap.keys(), ...actualMap.keys()]);
+  return [...names]
+    .filter((name) => expectedMap.get(name) !== actualMap.get(name))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 /** Drops every non-internal view and table, children first. Returns how many tables were dropped. */
 export async function dropAll(db: BackupD1DatabaseLike): Promise<number> {
   const rows = (await readMaster(db)).filter((row) => !isInternal(row.name));
@@ -794,10 +882,20 @@ export async function verifyBackupConsistency(
   schema: Schema,
   records: readonly TableRecord[],
   opts: D1Options = {},
+  sequences?: readonly SequenceRecord[] | undefined,
 ): Promise<void> {
   const current = await readSchema(db, opts);
   if (JSON.stringify(current.entries) !== JSON.stringify(schema.entries)) {
     throw new BackupError("inconsistent-snapshot", "database schema changed during backup");
+  }
+  if (sequences !== undefined) {
+    const currentSequences = await readSequences(db, {
+      markerTable: opts.markerTable,
+      allowedTables: schema.tables.filter((table) => !table.derived).map((table) => table.name),
+    });
+    if (diffSequences(sequences, currentSequences).length > 0) {
+      throw new BackupError("inconsistent-snapshot", "database sequences changed during backup");
+    }
   }
 
   const plansByLower = new Map(schema.tables.map((plan) => [plan.name.toLowerCase(), plan]));

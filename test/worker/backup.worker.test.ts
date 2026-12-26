@@ -392,4 +392,80 @@ describe("D1 + R2 backup Workflow in workerd", () => {
       runBackup(b, directStep, "20261201T000000Z-fts4", tools, { sources: ["files"], derivedTables: ["plain_table"] }),
     ).rejects.toThrow("unsupported-derived-table");
   });
+
+  it("preserves and verifies sqlite_sequence high-water marks for AUTOINCREMENT tables (#33)", async () => {
+    const b = getEnv();
+    await b.db.prepare("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)").run();
+    await b.db.prepare("INSERT INTO events (id, label) VALUES (1, 'first')").run();
+    await b.db.prepare("INSERT INTO events (id, label) VALUES (50, 'peak')").run();
+    await b.db.prepare("DELETE FROM events WHERE id = 50").run();
+
+    // Also test an AUTOINCREMENT table where every row was deleted before backup.
+    await b.db.prepare("CREATE TABLE emptied (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)").run();
+    await b.db.prepare("INSERT INTO emptied (id, label) VALUES (25, 'gone')").run();
+    await b.db.prepare("DELETE FROM emptied WHERE id = 25").run();
+
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+    const opts = { sources: ["files"] };
+    const backed = await runBackup(b, directStep, "20261201T000000Z-seq1", tools, opts);
+    const summaryObj = await b.backupBucket.get(summaryKey(backed.run));
+    if (!summaryObj || !("json" in summaryObj)) {
+      throw new Error("summary.json missing");
+    }
+    const summary = await summaryObj.json<{ sequences?: { name: string; seq: number }[] }>();
+    expect(summary.sequences).toEqual([
+      { name: "emptied", seq: 25 },
+      { name: "events", seq: 50 },
+    ]);
+
+    // Positive drill verifies sequence values match before cleanup.
+    let scratchSeqs: unknown[] = [];
+    const inspectSeqStep: BackupStep = {
+      async do<T>(name: string, fn: () => Promise<T>): Promise<T> {
+        if (name === "empty the scratch copies") {
+          const res = await b.scratchDb.prepare("SELECT name, seq FROM sqlite_sequence ORDER BY name").all();
+          scratchSeqs = [...(res.results ?? [])];
+        }
+        return fn();
+      },
+    };
+    const drill = await runDrill(b, inspectSeqStep, backed.run, tools, opts);
+    expect(drill.ok).toBe(true);
+    expect(drill.d1?.mismatched).toEqual([]);
+    expect(drill.d1?.mismatchedSequences).toEqual([]);
+    expect(scratchSeqs).toEqual([
+      { name: "emptied", seq: 25 },
+      { name: "events", seq: 50 },
+    ]);
+
+    // Negative drill detects corrupted sqlite_sequence before read-back verification.
+    const tamperSeqStep: BackupStep = {
+      async do<T>(name: string, fn: () => Promise<T>): Promise<T> {
+        if (name === "read back database sequences") {
+          await b.scratchDb.prepare("UPDATE sqlite_sequence SET seq = 1 WHERE name = 'events'").run();
+        }
+        return fn();
+      },
+    };
+    const tamperedDrill = await runDrill(b, tamperSeqStep, backed.run, tools, opts);
+    expect(tamperedDrill.ok).toBe(false);
+    expect(tamperedDrill.d1?.mismatchedSequences).toEqual(["events"]);
+
+    // Restore into empty DB preserves IDs 51 and 26 on next insert.
+    await dropAll(b.db);
+    const restored = await runRestore(b, directStep, backed.run, ["d1"], tools, opts);
+    expect(restored.ok).toBe(true);
+    expect(restored.d1?.mismatchedSequences).toEqual([]);
+
+    await b.db.prepare("INSERT INTO events (label) VALUES ('next')").run();
+    const nextEvent = await b.db.prepare("SELECT id, label FROM events ORDER BY id").all();
+    expect(nextEvent.results).toEqual([
+      { id: 1, label: "first" },
+      { id: 51, label: "next" },
+    ]);
+
+    await b.db.prepare("INSERT INTO emptied (label) VALUES ('after-empty')").run();
+    const nextEmptied = await b.db.prepare("SELECT id, label FROM emptied ORDER BY id").all();
+    expect(nextEmptied.results).toEqual([{ id: 26, label: "after-empty" }]);
+  });
 });
