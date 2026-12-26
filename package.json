@@ -24,6 +24,10 @@
     "./backup": {
       "types": "./dist/packages/backup/index.d.ts",
       "default": "./dist/packages/backup/index.js"
+    },
+    "./edge": {
+      "types": "./dist/packages/edge/index.d.ts",
+      "default": "./dist/packages/edge/index.js"
     }
   },
   "files": [
