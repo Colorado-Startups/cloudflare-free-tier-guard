@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: Apache-2.0
+// Atomic D1 $0 spend caps, SSE usage settlement, and metered Workers AI binding wrapper.
+// Zero node:* imports: compatible with Cloudflare Workers (workerd) and Node >=24.
+
+import { isExcludedWorkersAiModelId } from "./catalog.js";
+import {
+  DEFAULT_SAFE_DAILY_NEURON_CAP,
+  WORKERS_AI_FREE_NEURONS,
+  abandonedNeurons,
+  secondsUntilUtcMidnight,
+  usageNeurons,
+  utcDayPeriod,
+  worstCaseNeurons,
+} from "./neurons.js";
+
+export const SPEND_COUNTERS_MIGRATION_SQL =
+  "CREATE TABLE IF NOT EXISTS spend_counters (" +
+  "meter TEXT NOT NULL, " +
+  "period TEXT NOT NULL, " +
+  "used INTEGER NOT NULL DEFAULT 0, " +
+  "PRIMARY KEY (meter, period)" +
+  ");";
+
+export interface D1ResultLike<T = unknown> {
+  readonly results?: readonly T[] | undefined;
+}
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  first<T = unknown>(colName?: string): Promise<T | null>;
+  run(): Promise<unknown>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+  batch<T = unknown>(statements: D1PreparedStatementLike[]): Promise<D1ResultLike<T>[]>;
+}
+
+export type WaitUntil = (promise: Promise<unknown>) => void;
+
+export interface BudgetExhaustedDetails {
+  readonly meter: string;
+  readonly period: string;
+  readonly requested: number;
+  readonly limit: number;
+  readonly retryAfterSeconds: number;
+}
+
+export class BudgetExhaustedError extends Error {
+  override readonly name = "BudgetExhaustedError";
+  readonly meter: string;
+  readonly period: string;
+  readonly requested: number;
+  readonly limit: number;
+  readonly retryAfterSeconds: number;
+
+  constructor(details: BudgetExhaustedDetails) {
+    super(`Budget exhausted for ${details.meter} (${details.period})`);
+    this.meter = details.meter;
+    this.period = details.period;
+    this.requested = details.requested;
+    this.limit = details.limit;
+    this.retryAfterSeconds = details.retryAfterSeconds;
+  }
+}
+
+export class ModelRefusedError extends Error {
+  override readonly name = "ModelRefusedError";
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`Workers AI call refused: ${reason}`);
+    this.reason = reason;
+  }
+}
+
+export interface D1BudgetReservation {
+  readonly meter: string;
+  readonly period: string;
+  readonly amount: number;
+  readonly limit: number;
+}
+
+export interface D1BudgetAdjustment {
+  readonly meter: string;
+  readonly period: string;
+  readonly delta: number;
+}
+
+function ceilNonNegativeAmount(amount: number): number | null {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) {
+    return null;
+  }
+  const rounded = Math.ceil(amount);
+  return Number.isSafeInteger(rounded) ? rounded : null;
+}
+
+/**
+ * Single-statement atomic D1 reservation. Returns true only when `used + amount <= limit`.
+ * Fails closed (false) on invalid amounts, non-positive limits, or amounts exceeding limit.
+ */
+export async function reserveD1Budget(
+  db: D1DatabaseLike,
+  input: D1BudgetReservation,
+): Promise<boolean> {
+  const n = ceilNonNegativeAmount(input.amount);
+  const limit = ceilNonNegativeAmount(input.limit);
+  if (n === null || limit === null || n <= 0 || limit <= 0 || n > limit) {
+    return false;
+  }
+  const row = await db
+    .prepare(
+      "INSERT INTO spend_counters (meter, period, used) VALUES (?1, ?2, ?3) " +
+        "ON CONFLICT (meter, period) DO UPDATE SET used = used + ?3 WHERE used + ?3 <= ?4 " +
+        "RETURNING used",
+    )
+    .bind(input.meter, input.period, n, limit)
+    .first<{ used: number }>();
+  return row !== null;
+}
+
+/**
+ * Atomically reserves multiple meters inside one D1 batch.
+ * Either every meter succeeds or none is modified.
+ */
+export async function reserveD1BudgetAll(
+  db: D1DatabaseLike,
+  items: readonly D1BudgetReservation[],
+): Promise<boolean> {
+  if (items.length === 0) return false;
+  const merged = new Map<string, { meter: string; period: string; amount: number; limit: number }>();
+  for (const item of items) {
+    const n = ceilNonNegativeAmount(item.amount);
+    const limit = ceilNonNegativeAmount(item.limit);
+    if (n === null || limit === null || n <= 0 || limit <= 0) {
+      return false;
+    }
+    const key = `${item.meter}\0${item.period}`;
+    const existing = merged.get(key);
+    if (existing) {
+      const nextAmount = existing.amount + n;
+      if (!Number.isSafeInteger(nextAmount)) return false;
+      existing.amount = nextAmount;
+      existing.limit = Math.min(existing.limit, limit);
+    } else {
+      merged.set(key, { meter: item.meter, period: item.period, amount: n, limit });
+    }
+  }
+
+  const rows = [...merged.values()];
+  if (rows.some((r) => r.amount > r.limit)) {
+    return false;
+  }
+  if (rows.length === 1) {
+    return reserveD1Budget(db, rows[0]!);
+  }
+
+  const insertValues: string[] = [];
+  const insertBindings: unknown[] = [];
+  const gateChecks: string[] = [];
+  const gateBindings: unknown[] = [];
+  const caseClauses: string[] = [];
+  const caseBindings: unknown[] = [];
+  const whereClauses: string[] = [];
+  const whereBindings: unknown[] = [];
+
+  rows.forEach((r, i) => {
+    const base = i * 2 + 1;
+    insertValues.push(`(?${base}, ?${base + 1}, 0)`);
+    insertBindings.push(r.meter, r.period);
+  });
+
+  let p = 1;
+  for (const r of rows) {
+    gateChecks.push(
+      `EXISTS (SELECT 1 FROM spend_counters WHERE meter = ?${p} AND period = ?${p + 1} AND used + ?${p + 2} <= ?${p + 3})`,
+    );
+    gateBindings.push(r.meter, r.period, r.amount, r.limit);
+    p += 4;
+  }
+  for (const r of rows) {
+    caseClauses.push(`WHEN meter = ?${p} AND period = ?${p + 1} THEN ?${p + 2}`);
+    caseBindings.push(r.meter, r.period, r.amount);
+    p += 3;
+  }
+  for (const r of rows) {
+    whereClauses.push(`(meter = ?${p} AND period = ?${p + 1})`);
+    whereBindings.push(r.meter, r.period);
+    p += 2;
+  }
+
+  const insertSql = `INSERT OR IGNORE INTO spend_counters (meter, period, used) VALUES ${insertValues.join(", ")}`;
+  const updateSql =
+    `WITH gate AS MATERIALIZED (SELECT CASE WHEN ${gateChecks.join(" AND ")} THEN 1 ELSE 0 END AS allowed) ` +
+    `UPDATE spend_counters SET used = used + CASE ${caseClauses.join(" ")} ELSE 0 END ` +
+    `WHERE (SELECT allowed FROM gate) = 1 AND (${whereClauses.join(" OR ")}) RETURNING meter, period, used`;
+
+  const results = await db.batch<{ meter: string; period: string; used: number }>([
+    db.prepare(insertSql).bind(...insertBindings),
+    db.prepare(updateSql).bind(...gateBindings, ...caseBindings, ...whereBindings),
+  ]);
+  const updated = results[1];
+  return (updated?.results?.length ?? 0) === rows.length;
+}
+
+export async function adjustD1Budget(
+  db: D1DatabaseLike,
+  input: D1BudgetAdjustment,
+): Promise<void> {
+  if (typeof input.delta !== "number" || !Number.isFinite(input.delta) || input.delta === 0) {
+    return;
+  }
+  const rounded = Math.round(input.delta);
+  if (!Number.isSafeInteger(rounded) || rounded === 0) {
+    return;
+  }
+  await db
+    .prepare("UPDATE spend_counters SET used = MAX(0, used + ?3) WHERE meter = ?1 AND period = ?2")
+    .bind(input.meter, input.period, rounded)
+    .run();
+}
+
+export async function getD1BudgetUsed(
+  db: D1DatabaseLike,
+  input: { readonly meter: string; readonly period: string },
+): Promise<number> {
+  const row = await db
+    .prepare("SELECT used FROM spend_counters WHERE meter = ?1 AND period = ?2")
+    .bind(input.meter, input.period)
+    .first<{ used: number }>();
+  return row?.used ?? 0;
+}
+
+export interface StreamUsageRead {
+  usage: unknown;
+  frames: number;
+  chars: number;
+}
+
+const DELTA_TEXT_RE = /"(?:reasoning_)?content":"((?:[^"\\]|\\.)*)"/g;
+
+/**
+ * Zero-copy SSE stream wrapper capturing usage metadata, frame count, and output chars.
+ * Cancels upstream immediately on reader cancel and invokes `onCancel` (via `waitUntil` if provided).
+ */
+export function tapSseUsage(
+  stream: ReadableStream<Uint8Array>,
+  handlers: {
+    onEnd: (read: StreamUsageRead) => Promise<void>;
+    onCancel: (read: StreamUsageRead) => Promise<void>;
+  },
+  waitUntil?: WaitUntil,
+): ReadableStream<Uint8Array> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const read: StreamUsageRead = { usage: null, frames: 0, chars: 0 };
+  let buffer = "";
+
+  const scan = (line: string): void => {
+    if (!line.startsWith("data:") || line.includes("[DONE]")) return;
+    read.frames += 1;
+    for (const match of line.matchAll(DELTA_TEXT_RE)) {
+      read.chars += match[1]!.length;
+    }
+    if (!line.includes('"usage"')) return;
+    try {
+      const frame = JSON.parse(line.replace(/^data:\s*/, "")) as { usage?: unknown } | null;
+      if (frame?.usage && typeof frame.usage === "object") {
+        read.usage = frame.usage;
+      }
+    } catch {
+      // Ignore non-JSON SSE data frames.
+    }
+  };
+
+  const take = (chunk?: Uint8Array): void => {
+    buffer += chunk ? decoder.decode(chunk, { stream: true }) : decoder.decode();
+    const lines = buffer.split("\n");
+    buffer = chunk ? (lines.pop() ?? "") : "";
+    for (const line of lines) scan(line);
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (!done) {
+        take(value);
+        controller.enqueue(value);
+        return;
+      }
+      take();
+      await handlers.onEnd(read);
+      controller.close();
+    },
+    cancel(reason) {
+      const settle = (async () => {
+        await reader.cancel(reason).catch(() => undefined);
+        await handlers.onCancel(read);
+      })().catch((err: unknown) => {
+        console.error("spend_cancel_failed", err instanceof Error ? err.name : typeof err);
+      });
+      waitUntil?.(settle);
+      return settle;
+    },
+  });
+}
+
+/**
+ * True only when a Workers AI error was refused before execution (no Neurons billed).
+ * 5xx, timeouts, and unknown errors return false so worst-case holds stay intact.
+ */
+export function isRefusedUnbilledError(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  return /\b(?:3036|3040|400|401|403|404|405|409|413|415|422|429)\b|capacity|too many requests|rate.?limit/i.test(text);
+}
+
+export interface ForwardedOptionsConfig {
+  readonly allowGateway?: boolean | undefined;
+  readonly enforceNonPrc?: boolean | undefined;
+}
+
+export function forwardedWorkersAiOptions(
+  model: string,
+  options?: unknown,
+  config: ForwardedOptionsConfig = {},
+): { signal: AbortSignal } | undefined {
+  if (typeof model !== "string" || !model.startsWith("@cf/")) {
+    throw new ModelRefusedError("model");
+  }
+  const enforceNonPrc = config.enforceNonPrc ?? true;
+  if (enforceNonPrc && isExcludedWorkersAiModelId(model)) {
+    throw new ModelRefusedError("prc_excluded_model");
+  }
+  if (options !== undefined && options !== null && typeof options !== "object") {
+    throw new ModelRefusedError("options");
+  }
+  const record = (options ?? {}) as { gateway?: unknown; signal?: unknown };
+  if (!config.allowGateway && record.gateway !== undefined) {
+    throw new ModelRefusedError("gateway");
+  }
+  return record.signal instanceof AbortSignal ? { signal: record.signal } : undefined;
+}
+
+export interface WorkersAiBindingLike {
+  run(model: string, input: unknown, options?: unknown): Promise<unknown>;
+}
+
+export interface MeteredWorkersAiOptions {
+  readonly dailyNeuronCap?: number | undefined;
+  readonly meter?: string | undefined;
+  readonly now?: (() => Date) | undefined;
+  readonly waitUntil?: WaitUntil | undefined;
+  readonly allowGateway?: boolean | undefined;
+  readonly enforceNonPrc?: boolean | undefined;
+}
+
+/**
+ * Wraps `env.AI` with atomic pre-flight D1 Neuron reservation, zero retries,
+ * SSE stream settlement, and unbilled-refusal release.
+ */
+export function createMeteredWorkersAiBinding(
+  ai: WorkersAiBindingLike,
+  db: D1DatabaseLike,
+  options: MeteredWorkersAiOptions = {},
+): WorkersAiBindingLike {
+  const rawCap = options.dailyNeuronCap ?? DEFAULT_SAFE_DAILY_NEURON_CAP;
+  const dailyNeuronCap =
+    typeof rawCap === "number" && Number.isSafeInteger(rawCap) && rawCap >= 0
+      ? Math.min(rawCap, WORKERS_AI_FREE_NEURONS)
+      : 0;
+  const meter = options.meter ?? "neurons";
+  const now = options.now ?? (() => new Date());
+  const waitUntil = options.waitUntil;
+  const forwardConfig: ForwardedOptionsConfig = {
+    allowGateway: options.allowGateway,
+    enforceNonPrc: options.enforceNonPrc,
+  };
+
+  return {
+    async run(model: string, input: unknown, callOptions?: unknown): Promise<unknown> {
+      const forward = forwardedWorkersAiOptions(model, callOptions, forwardConfig);
+      const current = now();
+      const period = utcDayPeriod(current);
+      const hold = worstCaseNeurons(model, input);
+      const reserved = await reserveD1Budget(db, {
+        meter,
+        period,
+        amount: hold,
+        limit: dailyNeuronCap,
+      });
+      if (!reserved) {
+        throw new BudgetExhaustedError({
+          meter,
+          period,
+          requested: hold,
+          limit: dailyNeuronCap,
+          retryAfterSeconds: secondsUntilUtcMidnight(current),
+        });
+      }
+
+      let result: unknown;
+      try {
+        result = forward ? await ai.run(model, input, forward) : await ai.run(model, input);
+      } catch (err) {
+        if (isRefusedUnbilledError(err)) {
+          await adjustD1Budget(db, { meter, period, delta: -hold }).catch((settleErr: unknown) => {
+            console.error("spend_release_failed", settleErr instanceof Error ? settleErr.name : typeof settleErr);
+          });
+        }
+        throw err;
+      }
+
+      const settleTo = async (spent: number | null): Promise<void> => {
+        if (spent !== null) {
+          await adjustD1Budget(db, { meter, period, delta: spent - hold }).catch((settleErr: unknown) => {
+            console.error("spend_settle_failed", settleErr instanceof Error ? settleErr.name : typeof settleErr);
+          });
+        }
+      };
+
+      if (typeof ReadableStream !== "undefined" && result instanceof ReadableStream) {
+        return tapSseUsage(
+          result as ReadableStream<Uint8Array>,
+          {
+            onEnd: (read) => settleTo(usageNeurons(model, read.usage)),
+            onCancel: (read) => settleTo(usageNeurons(model, read.usage) ?? abandonedNeurons(model, input, read)),
+          },
+          waitUntil,
+        );
+      }
+
+      const usage = (result as { usage?: unknown } | null)?.usage ?? null;
+      await settleTo(usageNeurons(model, usage));
+      return result;
+    },
+  };
+}

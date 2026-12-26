@@ -20,7 +20,7 @@ flowchart LR
 | Resend Contacts | `1,000` contacts max | `950` safe cap, `60`s expiring leases, SHA-256 suppression ledger | `CFG-3` |
 | MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, hibernating WS relay | `CFG-5` |
 
-## What Ships Now (`CFG-1`)
+## What Ships Now (`CFG-1`, `CFG-2`)
 
 | Export / File | Purpose |
 | --- | --- |
@@ -29,6 +29,11 @@ flowchart LR
 | `evaluateFreeTierCap({ used, requested, cap })` | Fail-closed safe-integer budget evaluator returning `{ allowed, remaining, status: 200 \| 429 }` |
 | `createBudgetExceededResponse(resource, options?)` | Hardened HTTP `429` JSON response (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, optional `Retry-After`) |
 | `checkWorkerdRuntimeCompatibility()` | Verifies Web Standard globals (`crypto.subtle`, `Headers`, `Request`, `Response`, `URL`) |
+| `reserveD1Budget()`, `reserveD1BudgetAll()`, `adjustD1Budget()` | Single-statement atomic D1 spend reservations, multi-meter atomic batches, and non-negative settlement (`./workers-ai`) |
+| `tapSseUsage()` | Zero-copy SSE stream wrapper settling `usage` frames on end or cancel with immediate upstream abort (`./workers-ai`) |
+| `createMeteredWorkersAiBinding()` | Wraps `env.AI` with pre-flight D1 Neuron holds, `@cf/` & non-PRC model enforcement, gateway refusal, and unbilled-refusal release (`./workers-ai`) |
+| `createWorkersAiClient()` | Zero-retry typed client (`runText`, `runJson`, `embed`, `generateImage`, `transcribe`, `listModels`) with optional D1 budget (`./workers-ai`) |
+| `parseLlamaGuardVerdict()`, `checkGrounding()` | Fail-closed Llama Guard 3 safety verifier and deterministic grounding/echo checker (`./workers-ai`) |
 | `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
 
 ## Quickstart
@@ -58,7 +63,7 @@ if (!check.allowed) {
 | Card | Milestone | Status |
 | --- | --- | --- |
 | `CFG-1` | Bootstrap repo, SEO/AEO docs, core budget guards, and zero-dep `workerd` CI harness | Done (#1) |
-| `CFG-2` | Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, and zero-retry `env.AI` client | Todo |
+| `CFG-2` | Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, and zero-retry `env.AI` client | Done |
 | `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Todo |
 | `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Todo |
 | `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Todo |
