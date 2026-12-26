@@ -1,0 +1,1019 @@
+// SPDX-License-Identifier: Apache-2.0
+// Lease-guarded D1 Resend contact-sync engine and append-only SHA-256 suppression
+// ledger keeping applications strictly inside Resend's 1,000-contact free tier
+// (default safe cap: 950 contacts, 60s expiring reservation leases).
+// Zero node:* imports: compatible with Cloudflare Workers (workerd) and Node >=24.
+
+import {
+  RESEND_CLAIM_LEASE_MS,
+  RESEND_FREE_CONTACT_CAP,
+  addResendContact,
+  deleteResendEmail,
+  emailSha256Hex,
+  normalizeContactEmail,
+  unsubscribeResendEmail,
+  type ResendClientOptions,
+  type ResendOutcome,
+} from "./client.js";
+
+export interface ResendD1Meta {
+  readonly changes?: number | undefined;
+}
+
+export interface ResendD1Result<T = unknown> {
+  readonly results?: readonly T[] | undefined;
+  readonly meta?: ResendD1Meta | undefined;
+}
+
+export interface ResendD1PreparedStatementLike {
+  bind(...values: unknown[]): ResendD1PreparedStatementLike;
+  first<T = unknown>(colName?: string): Promise<T | null>;
+  all<T = unknown>(): Promise<ResendD1Result<T>>;
+  run(): Promise<ResendD1Result>;
+}
+
+export interface ResendD1DatabaseLike {
+  prepare(query: string): ResendD1PreparedStatementLike;
+}
+
+export interface ResendGuardEnv {
+  readonly RESEND_API_KEY?: string | undefined;
+  readonly RESEND_AUDIENCE_ID?: string | undefined;
+}
+
+export interface ResendGuardOptions extends ResendClientOptions {
+  readonly now?: Date | undefined;
+  readonly contactCap?: number | undefined;
+  readonly claimLeaseMs?: number | undefined;
+  readonly onWarn?: ((message: string) => void) | undefined;
+  readonly onError?: ((message: string) => void) | undefined;
+}
+
+export interface GuardedResendContactInput {
+  readonly memberId: string;
+  readonly email: string;
+  readonly firstName?: string | undefined;
+  readonly lastName?: string | undefined;
+  readonly optedIn: boolean;
+  readonly allowVerifiedReoptIn?: boolean | undefined;
+}
+
+export type GuardedResendSyncStatus =
+  | "synced"
+  | "cap_deferred"
+  | "suppressed"
+  | "skipped"
+  | "error"
+  | "failed";
+
+export interface GuardedSlotResendContactInput {
+  readonly email: string;
+  readonly firstName?: string | undefined;
+  readonly lastName?: string | undefined;
+}
+
+export interface SlotResendContactResult {
+  readonly status: "synced" | "suppressed" | "in_progress" | "cap_deferred" | "skipped" | "failed";
+  readonly outcome: ResendOutcome | null;
+}
+
+export interface ReconcileResendCounts {
+  synced: number;
+  unsubscribed: number;
+  deferred: number;
+  failed: number;
+}
+
+function resolveCap(opts?: ResendGuardOptions): number {
+  const cap = opts?.contactCap ?? RESEND_FREE_CONTACT_CAP;
+  if (!Number.isSafeInteger(cap) || cap < 0) {
+    throw new RangeError("contactCap must be a non-negative safe integer");
+  }
+  return cap;
+}
+
+function resolveLeaseMs(opts?: ResendGuardOptions): number {
+  const lease = opts?.claimLeaseMs ?? RESEND_CLAIM_LEASE_MS;
+  if (!Number.isSafeInteger(lease) || lease <= 0) {
+    throw new RangeError("claimLeaseMs must be a positive safe integer");
+  }
+  return lease;
+}
+
+/**
+ * Records a SHA-256 hash of a normalized email in the append-only
+ * `email_suppressions` ledger. Never stores raw email addresses.
+ */
+export async function recordEmailSuppression(
+  db: ResendD1DatabaseLike,
+  email: string,
+  reason: string,
+  now: Date = new Date(),
+): Promise<string> {
+  const emailHash = await emailSha256Hex(email);
+  const cleanReason = String(reason || "unsubscribed").trim() || "unsubscribed";
+  await db
+    .prepare(
+      "INSERT INTO email_suppressions (email_sha256, reason, created_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(email_sha256) DO NOTHING",
+    )
+    .bind(emailHash, cleanReason, now.toISOString())
+    .run();
+  return emailHash;
+}
+
+/**
+ * Checks whether the normalized email's SHA-256 hash exists in `email_suppressions`.
+ */
+export async function isEmailSuppressed(
+  db: ResendD1DatabaseLike,
+  email: string,
+): Promise<boolean> {
+  const emailHash = await emailSha256Hex(email);
+  const row = await db
+    .prepare("SELECT 1 AS hit FROM email_suppressions WHERE email_sha256 = ?")
+    .bind(emailHash)
+    .first<{ hit: number }>();
+  return Boolean(row);
+}
+
+/**
+ * Syncs an opted-in member to Resend Contacts behind the shared D1 free-tier
+ * cap (default 950), expiring reservation leases (default 60s), slot ownership
+ * guards (`resend_slot_owner`), and the append-only `email_suppressions` ledger.
+ */
+export async function syncResendContactGuarded(
+  db: ResendD1DatabaseLike,
+  env: ResendGuardEnv,
+  input: GuardedResendContactInput,
+  opts: ResendGuardOptions = {},
+): Promise<GuardedResendSyncStatus> {
+  const now = opts.now ?? new Date();
+  const nowIso = now.toISOString();
+  const contactCap = resolveCap(opts);
+  const claimLeaseMs = resolveLeaseMs(opts);
+
+  if (!input.optedIn) {
+    return "skipped";
+  }
+
+  const normalizedInput = normalizeContactEmail(input.email);
+  const emailHash = await emailSha256Hex(normalizedInput);
+
+  if (!input.allowVerifiedReoptIn) {
+    const suppressed = await db
+      .prepare("SELECT 1 AS hit FROM email_suppressions WHERE email_sha256 = ?")
+      .bind(emailHash)
+      .first<{ hit: number }>();
+    if (suppressed) {
+      await db
+        .prepare("UPDATE community_members SET resend_sync_status = 'suppressed', updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ?")
+        .bind(nowIso, input.memberId, normalizedInput)
+        .run();
+      return "suppressed";
+    }
+  }
+
+  if (!env.RESEND_API_KEY || !env.RESEND_AUDIENCE_ID) {
+    return "skipped";
+  }
+
+  await db
+    .prepare("DELETE FROM resend_contact_slots WHERE status = 'reserving' AND claim_expires_at <= ?")
+    .bind(nowIso)
+    .run();
+
+  const staleCutoffIso = new Date(now.getTime() - claimLeaseMs).toISOString();
+  const current = await db
+    .prepare(
+      "SELECT resend_synced, resend_sync_status, resend_claim_expires_at, resend_slot_owner, updated_at FROM community_members WHERE id = ?",
+    )
+    .bind(input.memberId)
+    .first<{
+      resend_synced: number;
+      resend_sync_status: string;
+      resend_claim_expires_at: string | null;
+      resend_slot_owner: string | null;
+      updated_at: string;
+    }>();
+
+  const hasActiveLease =
+    current?.resend_sync_status === "reserving" &&
+    (current.resend_claim_expires_at !== null
+      ? current.resend_claim_expires_at > nowIso
+      : current.updated_at > staleCutoffIso);
+  if (hasActiveLease) {
+    return "cap_deferred";
+  }
+
+  const hasSlot = current?.resend_synced === 1;
+  const previousStatus = current?.resend_sync_status ?? "synced";
+  const claimToken = crypto.randomUUID();
+  const leaseExpiresIso = new Date(now.getTime() + claimLeaseMs).toISOString();
+  let heldClaimToken: string | null = null;
+  let ownsNewSlot = false;
+
+  const tryReserveFreshSlot = async (requireOptIn: boolean): Promise<GuardedResendSyncStatus | "reserved"> => {
+    const reserve = requireOptIn
+      ? await db
+          .prepare(
+            `UPDATE community_members
+             SET resend_synced = 1,
+                 resend_sync_status = 'reserving',
+                 resend_claim_token = ?,
+                 resend_claim_expires_at = ?,
+                 resend_slot_owner = ?,
+                 updated_at = ?
+             WHERE id = ?
+               AND resend_synced = 0
+               AND LOWER(TRIM(email)) = ?
+               AND ((SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots WHERE email_sha256 != ?)) < ?
+               AND EXISTS (
+                 SELECT 1 FROM member_preferences
+                 WHERE member_id = ? AND newsletter_opt_in = 1
+               )`,
+          )
+          .bind(
+            claimToken,
+            leaseExpiresIso,
+            claimToken,
+            nowIso,
+            input.memberId,
+            normalizedInput,
+            emailHash,
+            contactCap,
+            input.memberId,
+          )
+          .run()
+      : await db
+          .prepare(
+            `UPDATE community_members
+             SET resend_synced = 1,
+                 resend_sync_status = 'reserving',
+                 resend_claim_token = ?,
+                 resend_claim_expires_at = ?,
+                 resend_slot_owner = ?,
+                 updated_at = ?
+             WHERE id = ?
+               AND resend_synced = 0
+               AND LOWER(TRIM(email)) = ?
+               AND ((SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots WHERE email_sha256 != ?)) < ?`,
+          )
+          .bind(
+            claimToken,
+            leaseExpiresIso,
+            claimToken,
+            nowIso,
+            input.memberId,
+            normalizedInput,
+            emailHash,
+            contactCap,
+          )
+          .run();
+
+    if ((reserve.meta?.changes ?? 0) === 0) {
+      const recheck = await db
+        .prepare(
+          `SELECT m.email, m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
+           FROM community_members m
+           LEFT JOIN member_preferences mp ON mp.member_id = m.id
+           WHERE m.id = ?`,
+        )
+        .bind(input.memberId)
+        .first<{ email: string; resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();
+      if (
+        !recheck ||
+        normalizeContactEmail(recheck.email) !== normalizedInput ||
+        (requireOptIn && recheck.newsletter_opt_in !== 1)
+      ) {
+        return "suppressed";
+      }
+      if (recheck.resend_synced === 1) {
+        return recheck.resend_sync_status === "synced" ? "synced" : "cap_deferred";
+      }
+      await db
+        .prepare(
+          "UPDATE community_members SET resend_sync_status = 'cap_deferred', updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_synced = 0",
+        )
+        .bind(nowIso, input.memberId, normalizedInput)
+        .run();
+      const countRow = await db
+        .prepare(
+          "SELECT (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots) AS n",
+        )
+        .first<{ n: number }>();
+      const syncedCount = countRow?.n ?? contactCap;
+      opts.onWarn?.(`resend contact sync deferred at free cap: synced=${syncedCount} cap=${contactCap}`);
+      return "cap_deferred";
+    }
+    heldClaimToken = claimToken;
+    ownsNewSlot = true;
+    return "reserved";
+  };
+
+  const handleClaimMiss = async (requireOptIn: boolean): Promise<GuardedResendSyncStatus | "reserved"> => {
+    const after = await db
+      .prepare(
+        `SELECT m.email, m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
+         FROM community_members m
+         LEFT JOIN member_preferences mp ON mp.member_id = m.id
+         WHERE m.id = ?`,
+      )
+      .bind(input.memberId)
+      .first<{ email: string; resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();
+    if (!after || normalizeContactEmail(after.email) !== normalizedInput) {
+      return "suppressed";
+    }
+    if (after.resend_sync_status === "synced") return "synced";
+    if (after.resend_sync_status === "reserving") return "cap_deferred";
+    if (
+      after.resend_synced === 0 &&
+      (requireOptIn ? after.newsletter_opt_in === 1 : after.newsletter_opt_in !== 0)
+    ) {
+      return await tryReserveFreshSlot(requireOptIn);
+    }
+    return "suppressed";
+  };
+
+  if (!hasSlot) {
+    const reserved = await tryReserveFreshSlot(false);
+    if (reserved !== "reserved") return reserved;
+  } else if (previousStatus === "reserving") {
+    const reclaim = await db
+      .prepare(
+        `UPDATE community_members
+         SET resend_sync_status = 'reserving',
+             resend_claim_token = ?,
+             resend_claim_expires_at = ?,
+             resend_slot_owner = NULL,
+             updated_at = ?
+         WHERE id = ?
+           AND resend_synced = 1
+           AND resend_sync_status = 'reserving'
+           AND (
+             (resend_claim_expires_at IS NOT NULL AND resend_claim_expires_at <= ?)
+             OR (resend_claim_expires_at IS NULL AND updated_at <= ?)
+           )
+           AND LOWER(TRIM(email)) = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM member_preferences
+             WHERE member_id = ? AND newsletter_opt_in = 0
+           )`,
+      )
+      .bind(
+        claimToken,
+        leaseExpiresIso,
+        nowIso,
+        input.memberId,
+        nowIso,
+        staleCutoffIso,
+        normalizedInput,
+        input.memberId,
+      )
+      .run();
+    if ((reclaim.meta?.changes ?? 0) === 0) {
+      const recovered = await handleClaimMiss(false);
+      if (recovered !== "reserved") return recovered;
+    } else {
+      heldClaimToken = claimToken;
+      ownsNewSlot = false;
+    }
+  } else if (!input.allowVerifiedReoptIn && previousStatus === "suppressed") {
+    return "suppressed";
+  } else if (input.allowVerifiedReoptIn && previousStatus === "suppressed") {
+    const claim = await db
+      .prepare(
+        `UPDATE community_members
+         SET resend_sync_status = 'reserving',
+             resend_claim_token = ?,
+             resend_claim_expires_at = ?,
+             resend_slot_owner = NULL,
+             updated_at = ?
+         WHERE id = ?
+           AND resend_synced = 1
+           AND resend_sync_status = 'suppressed'
+           AND LOWER(TRIM(email)) = ?
+           AND EXISTS (
+             SELECT 1 FROM member_preferences
+             WHERE member_id = ? AND newsletter_opt_in = 1
+           )`,
+      )
+      .bind(claimToken, leaseExpiresIso, nowIso, input.memberId, normalizedInput, input.memberId)
+      .run();
+    if ((claim.meta?.changes ?? 0) === 0) {
+      const recovered = await handleClaimMiss(true);
+      if (recovered !== "reserved") return recovered;
+    } else {
+      heldClaimToken = claimToken;
+      ownsNewSlot = false;
+    }
+  } else if (previousStatus === "error" || previousStatus === "failed" || previousStatus === "pending") {
+    const claim = await db
+      .prepare(
+        `UPDATE community_members
+         SET resend_sync_status = 'reserving',
+             resend_claim_token = ?,
+             resend_claim_expires_at = ?,
+             resend_slot_owner = NULL,
+             updated_at = ?
+         WHERE id = ?
+           AND resend_synced = 1
+           AND resend_sync_status = ?
+           AND LOWER(TRIM(email)) = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM member_preferences
+             WHERE member_id = ? AND newsletter_opt_in = 0
+           )`,
+      )
+      .bind(claimToken, leaseExpiresIso, nowIso, input.memberId, previousStatus, normalizedInput, input.memberId)
+      .run();
+    if ((claim.meta?.changes ?? 0) === 0) {
+      const recovered = await handleClaimMiss(false);
+      if (recovered !== "reserved") return recovered;
+    } else {
+      heldClaimToken = claimToken;
+      ownsNewSlot = false;
+    }
+  }
+
+  const handleFailure = async (definitiveCreationFailure: boolean): Promise<GuardedResendSyncStatus> => {
+    if (ownsNewSlot && heldClaimToken) {
+      const rollback = await db
+        .prepare(
+          `UPDATE community_members
+           SET resend_synced = 0,
+               resend_sync_status = 'failed',
+               resend_claim_token = NULL,
+               resend_claim_expires_at = NULL,
+               resend_slot_owner = NULL,
+               updated_at = ?
+           WHERE id = ?
+             AND LOWER(TRIM(email)) = ?
+             AND resend_sync_status = 'reserving'
+             AND resend_claim_token = ?
+             AND resend_slot_owner = ?`,
+        )
+        .bind(nowIso, input.memberId, normalizedInput, heldClaimToken, heldClaimToken)
+        .run();
+      if ((rollback.meta?.changes ?? 0) === 0 && definitiveCreationFailure) {
+        // Release the unconfirmed slot if this attempt still owns it, while
+        // preserving any newer status (such as 'suppressed' from a concurrent opt-out).
+        await db
+          .prepare(
+            `UPDATE community_members
+             SET resend_synced = 0,
+                 resend_slot_owner = NULL,
+                 resend_claim_token = CASE WHEN resend_claim_token = ? THEN NULL ELSE resend_claim_token END,
+                 resend_claim_expires_at = CASE WHEN resend_claim_token = ? THEN NULL ELSE resend_claim_expires_at END,
+                 updated_at = ?
+             WHERE id = ?
+               AND LOWER(TRIM(email)) = ?
+               AND resend_slot_owner = ?`,
+          )
+          .bind(heldClaimToken, heldClaimToken, nowIso, input.memberId, normalizedInput, heldClaimToken)
+          .run();
+      }
+      return "failed";
+    }
+    if (heldClaimToken) {
+      await db
+        .prepare(
+          `UPDATE community_members
+           SET resend_synced = 1,
+               resend_sync_status = 'error',
+               resend_claim_token = NULL,
+               resend_claim_expires_at = NULL,
+               updated_at = ?
+           WHERE id = ?
+             AND LOWER(TRIM(email)) = ?
+             AND resend_sync_status = 'reserving'
+             AND resend_claim_token = ?`,
+        )
+        .bind(nowIso, input.memberId, normalizedInput, heldClaimToken)
+        .run();
+      return "error";
+    }
+    const nextStatus = previousStatus === "synced" ? "synced" : "error";
+    await db
+      .prepare(
+        "UPDATE community_members SET resend_synced = 1, resend_sync_status = ?, updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_sync_status != 'suppressed'",
+      )
+      .bind(nextStatus, nowIso, input.memberId, normalizedInput)
+      .run();
+    return "error";
+  };
+
+  const result = await addResendContact(
+    env.RESEND_API_KEY,
+    env.RESEND_AUDIENCE_ID,
+    {
+      email: normalizedInput,
+      firstName: input.firstName,
+      lastName: input.lastName,
+    },
+    opts,
+  );
+  if (result.outcome !== "ok") {
+    opts.onError?.(`resend contacts failed: HTTP ${result.status ?? "network"}`);
+    return await handleFailure(result.outcome === "invalid" || result.outcome === "unavailable");
+  }
+
+  const latest = await db
+    .prepare(
+      `SELECT m.email, m.resend_sync_status, mp.newsletter_opt_in
+       FROM community_members m
+       LEFT JOIN member_preferences mp ON mp.member_id = m.id
+       WHERE m.id = ?`,
+    )
+    .bind(input.memberId)
+    .first<{
+      email: string;
+      resend_sync_status: string;
+      newsletter_opt_in: number | null;
+    }>();
+
+  const latestSuppressed = !input.allowVerifiedReoptIn
+    ? await isEmailSuppressed(db, input.email)
+    : false;
+
+  const removeStaleContact = async (): Promise<void> => {
+    const delOut = await deleteResendEmail(env.RESEND_API_KEY, input.email, opts);
+    if (delOut === "ok") {
+      await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+    } else if (delOut !== "skipped") {
+      await unsubscribeResendEmail(env.RESEND_API_KEY, input.email, opts);
+    }
+  };
+
+  const compensateUnsubscribe = async (): Promise<GuardedResendSyncStatus> => {
+    const comp = await unsubscribeResendEmail(env.RESEND_API_KEY, input.email, opts);
+    const nextStatus = comp === "ok" ? "suppressed" : "error";
+    const claimGuard = heldClaimToken ?? "";
+    const update = await db
+      .prepare(
+        `UPDATE community_members
+         SET resend_synced = 1,
+             resend_sync_status = ?,
+             resend_claim_token = CASE WHEN resend_claim_token = ? THEN NULL ELSE resend_claim_token END,
+             resend_claim_expires_at = CASE WHEN resend_claim_token = ? THEN NULL ELSE resend_claim_expires_at END,
+             resend_slot_owner = NULL,
+             updated_at = ?
+         WHERE id = ?
+           AND LOWER(TRIM(email)) = ?
+           AND (resend_claim_token IS NULL OR resend_claim_token = ?)
+           AND (
+             resend_sync_status != 'synced'
+             OR (? = 0 AND EXISTS (
+               SELECT 1 FROM email_suppressions
+               WHERE email_sha256 = ?
+             ))
+             OR EXISTS (
+               SELECT 1 FROM member_preferences
+               WHERE member_id = ? AND newsletter_opt_in = 0
+             )
+           )`,
+      )
+      .bind(nextStatus, claimGuard, claimGuard, nowIso, input.memberId, normalizedInput, claimGuard, input.allowVerifiedReoptIn ? 1 : 0, emailHash, input.memberId)
+      .run();
+    if ((update.meta?.changes ?? 0) === 0) {
+      return "cap_deferred";
+    }
+    await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+    return nextStatus;
+  };
+
+  if (!latest || normalizeContactEmail(latest.email) !== normalizedInput) {
+    await removeStaleContact();
+    return "suppressed";
+  }
+
+  if (latest.newsletter_opt_in === 0 || latest.resend_sync_status === "suppressed" || latestSuppressed) {
+    return await compensateUnsubscribe();
+  }
+
+  const finalUpdate = heldClaimToken
+    ? await db
+        .prepare(
+          `UPDATE community_members
+           SET resend_synced = 1,
+               resend_sync_status = 'synced',
+               resend_synced_at = ?,
+               resend_contact_id = COALESCE(?, resend_contact_id),
+               resend_claim_token = NULL,
+               resend_claim_expires_at = NULL,
+               resend_slot_owner = NULL,
+               updated_at = ?
+           WHERE id = ?
+             AND LOWER(TRIM(email)) = ?
+             AND resend_sync_status = 'reserving'
+             AND resend_claim_token = ?`,
+        )
+        .bind(nowIso, result.contactId, nowIso, input.memberId, normalizedInput, heldClaimToken)
+        .run()
+    : await db
+        .prepare(
+          `UPDATE community_members
+           SET resend_synced = 1,
+               resend_sync_status = 'synced',
+               resend_synced_at = ?,
+               resend_contact_id = COALESCE(?, resend_contact_id),
+               resend_slot_owner = NULL,
+               updated_at = ?
+           WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_sync_status != 'suppressed'`,
+        )
+        .bind(nowIso, result.contactId, nowIso, input.memberId, normalizedInput)
+        .run();
+
+  if ((finalUpdate.meta?.changes ?? 0) === 0) {
+    const afterMiss = await db
+      .prepare(
+        `SELECT m.email, m.resend_sync_status, mp.newsletter_opt_in
+         FROM community_members m
+         LEFT JOIN member_preferences mp ON mp.member_id = m.id
+         WHERE m.id = ?`,
+      )
+      .bind(input.memberId)
+      .first<{ email: string; resend_sync_status: string; newsletter_opt_in: number | null }>();
+    if (!afterMiss || normalizeContactEmail(afterMiss.email) !== normalizedInput) {
+      await removeStaleContact();
+      return "suppressed";
+    }
+    if (afterMiss.resend_sync_status === "suppressed" || afterMiss.newsletter_opt_in === 0) {
+      return await compensateUnsubscribe();
+    }
+    if (afterMiss.resend_sync_status === "synced") {
+      return "synced";
+    }
+    if (heldClaimToken) {
+      await db
+        .prepare(
+          "UPDATE community_members SET resend_slot_owner = NULL, updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ? AND resend_slot_owner = ?",
+        )
+        .bind(nowIso, input.memberId, normalizedInput, heldClaimToken)
+        .run();
+    }
+    return "cap_deferred";
+  }
+
+  await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+  return "synced";
+}
+
+/**
+ * Syncs an anonymous newsletter/waitlist opt-in using only the PII-free
+ * hash-only `resend_contact_slots` table and the append-only
+ * `email_suppressions` ledger. Checks global cap FIRST so callers never leak
+ * whether an address is suppressed or already subscribed when full.
+ */
+export async function syncSlotResendContactGuarded(
+  db: ResendD1DatabaseLike,
+  env: ResendGuardEnv,
+  input: GuardedSlotResendContactInput,
+  opts: ResendGuardOptions = {},
+): Promise<SlotResendContactResult> {
+  if (!env.RESEND_API_KEY || !env.RESEND_AUDIENCE_ID) {
+    return { status: "skipped", outcome: null };
+  }
+  const apiKey = env.RESEND_API_KEY;
+  const audienceId = env.RESEND_AUDIENCE_ID;
+  const now = opts.now ?? new Date();
+  const nowIso = now.toISOString();
+  const contactCap = resolveCap(opts);
+  const claimLeaseMs = resolveLeaseMs(opts);
+  const leaseExpiresIso = new Date(now.getTime() + claimLeaseMs).toISOString();
+  const normalized = normalizeContactEmail(input.email);
+  const emailHash = await emailSha256Hex(normalized);
+
+  await db
+    .prepare("DELETE FROM resend_contact_slots WHERE status = 'reserving' AND claim_expires_at <= ?")
+    .bind(nowIso)
+    .run();
+
+  const capRow = await db
+    .prepare(
+      "SELECT (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots) AS n",
+    )
+    .first<{ n: number }>();
+  const currentTotal = capRow?.n ?? 0;
+  if (currentTotal >= contactCap) {
+    opts.onWarn?.(`resend contact sync deferred at free cap: synced=${currentTotal} cap=${contactCap}`);
+    return { status: "cap_deferred", outcome: null };
+  }
+
+  if (await isEmailSuppressed(db, normalized)) {
+    return { status: "suppressed", outcome: null };
+  }
+
+  const refreshSyncedMember = async (): Promise<SlotResendContactResult> => {
+    const res = await addResendContact(
+      apiKey,
+      audienceId,
+      { email: normalized, firstName: input.firstName, lastName: input.lastName },
+      opts,
+    );
+    if (res.outcome !== "ok") {
+      return { status: "failed", outcome: res.outcome };
+    }
+    const latestMember = await db
+      .prepare(
+        `SELECT m.resend_sync_status, mp.newsletter_opt_in
+         FROM community_members m
+         LEFT JOIN member_preferences mp ON mp.member_id = m.id
+         WHERE LOWER(TRIM(m.email)) = ?`,
+      )
+      .bind(normalized)
+      .first<{ resend_sync_status: string; newsletter_opt_in: number | null }>();
+    if (
+      (await isEmailSuppressed(db, normalized)) ||
+      latestMember?.resend_sync_status === "suppressed" ||
+      latestMember?.newsletter_opt_in === 0
+    ) {
+      const unsub = await unsubscribeResendEmail(apiKey, normalized, opts);
+      if (unsub !== "ok" && unsub !== "skipped") {
+        await db
+          .prepare(
+            "UPDATE community_members SET resend_sync_status = 'error', updated_at = ? WHERE LOWER(TRIM(email)) = ? AND (resend_sync_status != 'synced' OR EXISTS (SELECT 1 FROM email_suppressions WHERE email_sha256 = ?) OR EXISTS (SELECT 1 FROM member_preferences WHERE member_id = community_members.id AND newsletter_opt_in = 0))",
+          )
+          .bind(nowIso, normalized, emailHash)
+          .run();
+      }
+      return { status: "suppressed", outcome: null };
+    }
+    return { status: "synced", outcome: "ok" };
+  };
+
+  const member = await db
+    .prepare(
+      `SELECT m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
+       FROM community_members m
+       LEFT JOIN member_preferences mp ON mp.member_id = m.id
+       WHERE LOWER(TRIM(m.email)) = ?`,
+    )
+    .bind(normalized)
+    .first<{ resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();
+  if (member) {
+    if (member.resend_sync_status === "suppressed") return { status: "suppressed", outcome: null };
+    if (member.resend_synced === 1) {
+      if (member.newsletter_opt_in === 0) return { status: "suppressed", outcome: null };
+      if (member.resend_sync_status === "reserving") return { status: "in_progress", outcome: null };
+      return await refreshSyncedMember();
+    }
+  }
+
+  const refreshExistingSlot = async (): Promise<SlotResendContactResult> => {
+    const res = await addResendContact(
+      apiKey,
+      audienceId,
+      { email: normalized, firstName: input.firstName, lastName: input.lastName },
+      opts,
+    );
+    if (res.outcome !== "ok") {
+      return { status: "failed", outcome: res.outcome };
+    }
+    if (await isEmailSuppressed(db, normalized)) {
+      const delOut = await deleteResendEmail(apiKey, normalized, opts);
+      if (delOut === "ok" || delOut === "skipped") {
+        await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+      } else {
+        await unsubscribeResendEmail(apiKey, normalized, opts);
+      }
+      return { status: "suppressed", outcome: null };
+    }
+    await db
+      .prepare("UPDATE resend_contact_slots SET updated_at = ? WHERE email_sha256 = ?")
+      .bind(nowIso, emailHash)
+      .run();
+    return { status: "synced", outcome: "ok" };
+  };
+
+  const existingSlot = await db
+    .prepare("SELECT status FROM resend_contact_slots WHERE email_sha256 = ?")
+    .bind(emailHash)
+    .first<{ status: string }>();
+  if (existingSlot) {
+    if (existingSlot.status === "reserving") return { status: "in_progress", outcome: null };
+    return await refreshExistingSlot();
+  }
+
+  const claimToken = crypto.randomUUID();
+  const reserve = await db
+    .prepare(
+      `INSERT INTO resend_contact_slots
+         (email_sha256, status, claim_token, claim_expires_at, created_at, updated_at)
+       SELECT ?, 'reserving', ?, ?, ?, ?
+       WHERE NOT EXISTS (
+         SELECT 1 FROM resend_contact_slots WHERE email_sha256 = ?
+       )
+         AND NOT EXISTS (
+           SELECT 1 FROM email_suppressions WHERE email_sha256 = ?
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM community_members WHERE LOWER(TRIM(email)) = ? AND resend_synced = 1
+         )
+         AND (
+           (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) +
+           (SELECT COUNT(*) FROM resend_contact_slots)
+         ) < ?`,
+    )
+    .bind(
+      emailHash,
+      claimToken,
+      leaseExpiresIso,
+      nowIso,
+      nowIso,
+      emailHash,
+      emailHash,
+      normalized,
+      contactCap,
+    )
+    .run();
+
+  if ((reserve.meta?.changes ?? 0) === 0) {
+    if (await isEmailSuppressed(db, normalized)) {
+      return { status: "suppressed", outcome: null };
+    }
+    const recheckSlot = await db
+      .prepare("SELECT status FROM resend_contact_slots WHERE email_sha256 = ?")
+      .bind(emailHash)
+      .first<{ status: string }>();
+    if (recheckSlot) {
+      if (recheckSlot.status === "reserving") return { status: "in_progress", outcome: null };
+      return await refreshExistingSlot();
+    }
+    const recheckMember = await db
+      .prepare(
+        `SELECT m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
+         FROM community_members m
+         LEFT JOIN member_preferences mp ON mp.member_id = m.id
+         WHERE LOWER(TRIM(m.email)) = ?`,
+      )
+      .bind(normalized)
+      .first<{ resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();
+    if (recheckMember?.resend_sync_status === "suppressed") return { status: "suppressed", outcome: null };
+    if (recheckMember?.resend_synced === 1) {
+      if (recheckMember.newsletter_opt_in === 0) return { status: "suppressed", outcome: null };
+      if (recheckMember.resend_sync_status === "reserving") return { status: "in_progress", outcome: null };
+      return await refreshSyncedMember();
+    }
+    const countRow = await db
+      .prepare(
+        "SELECT (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots) AS n",
+      )
+      .first<{ n: number }>();
+    const syncedCount = countRow?.n ?? contactCap;
+    opts.onWarn?.(`resend contact sync deferred at free cap: synced=${syncedCount} cap=${contactCap}`);
+    return { status: "cap_deferred", outcome: null };
+  }
+
+  const res = await addResendContact(
+    apiKey,
+    audienceId,
+    { email: normalized, firstName: input.firstName, lastName: input.lastName },
+    opts,
+  );
+  if (res.outcome !== "ok") {
+    await db
+      .prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?")
+      .bind(emailHash, claimToken)
+      .run();
+    return { status: "failed", outcome: res.outcome };
+  }
+
+  if (await isEmailSuppressed(db, normalized)) {
+    const delOut = await deleteResendEmail(apiKey, normalized, opts);
+    if (delOut === "ok" || delOut === "skipped") {
+      await db
+        .prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?")
+        .bind(emailHash, claimToken)
+        .run();
+    } else {
+      await unsubscribeResendEmail(apiKey, normalized, opts);
+      await db
+        .prepare(
+          "UPDATE resend_contact_slots SET status = 'synced', claim_token = NULL, claim_expires_at = NULL, updated_at = ? WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
+        )
+        .bind(nowIso, emailHash, claimToken)
+        .run();
+    }
+    return { status: "suppressed", outcome: null };
+  }
+
+  await db
+    .prepare(
+      "UPDATE resend_contact_slots SET status = 'synced', claim_token = NULL, claim_expires_at = NULL, updated_at = ? WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
+    )
+    .bind(nowIso, emailHash, claimToken)
+    .run();
+  return { status: "synced", outcome: "ok" };
+}
+
+/**
+ * Unsubscribes a member in Resend Global Contacts by normalized current email
+ * and records `'suppressed'` on success or `'error'` for later retry.
+ */
+export async function unsubscribeResendContact(
+  db: ResendD1DatabaseLike,
+  env: Pick<ResendGuardEnv, "RESEND_API_KEY">,
+  input: { readonly memberId: string; readonly email: string },
+  opts: ResendGuardOptions = {},
+): Promise<ResendOutcome | "skipped"> {
+  if (!env.RESEND_API_KEY) {
+    return "skipped";
+  }
+  const nowIso = (opts.now ?? new Date()).toISOString();
+  const normalizedInput = normalizeContactEmail(input.email);
+  const markStatus = async (status: "suppressed" | "error") => {
+    await db
+      .prepare(
+        "UPDATE community_members SET resend_sync_status = ?, resend_claim_token = NULL, resend_claim_expires_at = NULL, updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ?",
+      )
+      .bind(status, nowIso, input.memberId, normalizedInput)
+      .run();
+  };
+
+  try {
+    const outcome = await unsubscribeResendEmail(env.RESEND_API_KEY, input.email, opts);
+    await markStatus(outcome === "ok" ? "suppressed" : "error");
+    return outcome;
+  } catch {
+    await markStatus("error");
+    return "delivery";
+  }
+}
+
+/**
+ * Retries up to `limit` (default 20) verified members whose Resend sync failed
+ * (`'error'`, `'failed'`, or expired `'reserving'`). Skips `'cap_deferred'` so
+ * free-tier caps are never retried as errors. Returns counts only (zero PII).
+ */
+export async function reconcilePendingResendPreferences(
+  db: ResendD1DatabaseLike,
+  env: ResendGuardEnv,
+  opts: ResendGuardOptions & { readonly limit?: number | undefined } = {},
+): Promise<ReconcileResendCounts> {
+  const counts: ReconcileResendCounts = { synced: 0, unsubscribed: 0, deferred: 0, failed: 0 };
+  if (!env.RESEND_API_KEY) {
+    return counts;
+  }
+  const now = opts.now ?? new Date();
+  const nowIso = now.toISOString();
+  const claimLeaseMs = resolveLeaseMs(opts);
+  const limit = opts.limit ?? 20;
+  if (!Number.isSafeInteger(limit) || limit <= 0) {
+    throw new RangeError("limit must be a positive safe integer");
+  }
+
+  await db
+    .prepare("DELETE FROM resend_contact_slots WHERE status = 'reserving' AND claim_expires_at <= ?")
+    .bind(nowIso)
+    .run();
+
+  const staleCutoffIso = new Date(now.getTime() - claimLeaseMs).toISOString();
+  const pending = await db
+    .prepare(
+      `SELECT m.id, m.email, mp.newsletter_opt_in
+       FROM community_members m
+       JOIN member_preferences mp ON mp.member_id = m.id
+       WHERE m.email_verified_at IS NOT NULL
+         AND (
+           m.resend_sync_status IN ('error', 'failed')
+           OR (
+             m.resend_sync_status = 'reserving'
+             AND (
+               (m.resend_claim_expires_at IS NOT NULL AND m.resend_claim_expires_at <= ?)
+               OR (m.resend_claim_expires_at IS NULL AND m.updated_at <= ?)
+             )
+           )
+         )
+       ORDER BY m.updated_at ASC
+       LIMIT ?`,
+    )
+    .bind(nowIso, staleCutoffIso, limit)
+    .all<{ id: string; email: string; newsletter_opt_in: number }>();
+
+  for (const row of pending.results ?? []) {
+    if (row.newsletter_opt_in === 0) {
+      const outcome = await unsubscribeResendContact(
+        db,
+        env,
+        { memberId: row.id, email: row.email },
+        opts,
+      );
+      if (outcome === "ok") counts.unsubscribed += 1;
+      else counts.failed += 1;
+    } else if (row.newsletter_opt_in === 1 && env.RESEND_AUDIENCE_ID) {
+      const status = await syncResendContactGuarded(
+        db,
+        env,
+        { memberId: row.id, email: row.email, optedIn: true },
+        opts,
+      );
+      if (status === "synced") counts.synced += 1;
+      else if (status === "cap_deferred") counts.deferred += 1;
+      else if (status === "suppressed") counts.unsubscribed += 1;
+      else counts.failed += 1;
+    }
+  }
+
+  return counts;
+}

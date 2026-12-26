@@ -17,13 +17,13 @@
 
 ## Exports
 
-- `.` -> `dist/packages/index.js` / `dist/packages/index.d.ts` (re-exports `./core` and `./workers-ai`)
+- `.` -> `dist/packages/index.js` / `dist/packages/index.d.ts` (re-exports `./core`, `./workers-ai`, and `./resend`)
 - `./core` -> `dist/packages/core/index.js` / `dist/packages/core/index.d.ts`
 - `./workers-ai` -> `dist/packages/workers-ai/index.js` / `dist/packages/workers-ai/index.d.ts` (atomic D1 `spend_counters` Neuron cap, SSE `tapSseUsage`, non-PRC Workers AI catalog, zero-retry client, Llama Guard 3 verifier, and deterministic grounding checker)
+- `./resend` -> `dist/packages/resend/index.js` / `dist/packages/resend/index.d.ts` (Resend `950`-contact lease-guarded D1 sync, append-only SHA-256 `email_suppressions` ledger, D1 migrations, and zero-dep RFC 5322 MIME builder)
 
 ## Planned Roadmap (Board #57)
 
-- `CFG-3`: Resend `950`-contact cap, `60`s expiring leases, append-only SHA-256 suppression engine.
 - `CFG-4`: Cross-region D1 + R2 backup Cloudflare Workflow and SHA-256 restore drills.
 - `CFG-5`: Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WebSocket relay.
 
