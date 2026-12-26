@@ -13,7 +13,9 @@ import {
   decodeValue,
   digestBody,
   encodeValue,
+  groupRestoreTables,
   parseBackupParams,
+  parseExternalContentFts5,
   parseManifest,
   resolveBackupPolicy,
   runIdAt,
@@ -29,6 +31,7 @@ test("policy defaults, source validation, and markerTable validation fail closed
   assert.ok(BACKUP_ERROR_CODES.includes("storage-cap"));
   assert.ok(BACKUP_ERROR_CODES.includes("inconsistent-snapshot"));
   assert.ok(BACKUP_ERROR_CODES.includes("target-not-empty"));
+  assert.ok(BACKUP_ERROR_CODES.includes("unsupported-derived-table"));
 
   assert.deepEqual(validateSources(["files", "assets"]), ["files", "assets"]);
   assert.throws(() => validateSources([]), BackupError);
@@ -209,4 +212,70 @@ test("copyPage charges serialized manifest UTF-8 bytes against storage budget (#
   });
   assert.equal(ok.copiedBytes, 2);
   assert.ok(ok.manifestBytes > 64);
+});
+
+test("parseExternalContentFts5 detects external-content FTS5 and rejects contentless/internal/non-FTS5 (#32)", () => {
+  assert.deepEqual(
+    parseExternalContentFts5("CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id')"),
+    { kind: "fts5", contentTable: "docs" },
+  );
+  assert.deepEqual(
+    parseExternalContentFts5('CREATE VIRTUAL TABLE IF NOT EXISTS "docs_fts" USING fts5(title, content="my_docs", tokenize=\'unicode61 tokenchars "-"\')'),
+    { kind: "fts5", contentTable: "my_docs" },
+  );
+  assert.deepEqual(
+    parseExternalContentFts5("CREATE VIRTUAL TABLE docs_fts USING fts5(title, content=docs)"),
+    { kind: "fts5", contentTable: "docs" },
+  );
+  assert.equal(parseExternalContentFts5("CREATE VIRTUAL TABLE docs_fts USING fts5(title, content='')"), null);
+  assert.equal(parseExternalContentFts5("CREATE VIRTUAL TABLE docs_fts USING fts5(title, body)"), null);
+  assert.equal(parseExternalContentFts5("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT)"), null);
+});
+
+test("groupRestoreTables keeps acyclic tables unstaged and stages self-referencing and cyclic SCCs (#31)", () => {
+  const parents = { name: "parents", columns: ["id"], rowidAlias: "id", derived: false, foreignKeys: [] };
+  const children = {
+    name: "children",
+    columns: ["id", "parent_id"],
+    rowidAlias: "id",
+    derived: false,
+    foreignKeys: [{ table: "parents", from: ["parent_id"], to: ["id"] }],
+  };
+  const acyclic = groupRestoreTables([children, parents]);
+  assert.equal(acyclic.length, 2);
+  assert.equal(acyclic[0].staged, false);
+  assert.equal(acyclic[0].tables[0].name, "parents");
+  assert.equal(acyclic[1].staged, false);
+  assert.equal(acyclic[1].tables[0].name, "children");
+
+  const nodes = {
+    name: "nodes",
+    columns: ["id", "parent_id"],
+    rowidAlias: "id",
+    derived: false,
+    foreignKeys: [{ table: "nodes", from: ["parent_id"], to: ["id"] }],
+  };
+  const selfGroups = groupRestoreTables([nodes]);
+  assert.equal(selfGroups.length, 1);
+  assert.equal(selfGroups[0].staged, true);
+  assert.deepEqual(selfGroups[0].tables.map((t) => t.name), ["nodes"]);
+
+  const teams = {
+    name: "teams",
+    columns: ["id", "lead_id"],
+    rowidAlias: "id",
+    derived: false,
+    foreignKeys: [{ table: "members", from: ["lead_id"], to: ["id"] }],
+  };
+  const members = {
+    name: "members",
+    columns: ["id", "team_id"],
+    rowidAlias: "id",
+    derived: false,
+    foreignKeys: [{ table: "teams", from: ["team_id"], to: ["id"] }],
+  };
+  const cyclic = groupRestoreTables([teams, members]);
+  assert.equal(cyclic.length, 1);
+  assert.equal(cyclic[0].staged, true);
+  assert.deepEqual(new Set(cyclic[0].tables.map((t) => t.name)), new Set(["teams", "members"]));
 });
