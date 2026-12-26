@@ -6,7 +6,7 @@ const BASE64_LINE = 76;
 const WORD_BYTES = 45;
 const HEADER_CONTROL_RE = /[\r\n\u0000-\u001f\u007f]+/g;
 const HEADER_CONTROL_TEST_RE = /[\r\n\u0000-\u001f\u007f]/;
-const ADDR_FORBIDDEN_RE = /[\s<>,;"'\\():[\]]/;
+const ADDR_FORBIDDEN_RE = /[\s<>,;"\\():[\]]/;
 const encoder = new TextEncoder();
 
 function validateAddrSpec(raw: unknown, errorMessage: string): string {

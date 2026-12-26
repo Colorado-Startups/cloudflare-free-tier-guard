@@ -121,9 +121,14 @@ async function ensureMemberNormalizedEmail(
   }
 }
 
+const INLINE_BACKFILL_LIMIT = 25;
+const MEMBER_PRECEDENCE_ORDER =
+  "ORDER BY CASE WHEN m.resend_sync_status = 'suppressed' OR mp.newsletter_opt_in = 0 THEN 0 ELSE 1 END, m.resend_synced DESC, CASE WHEN m.resend_sync_status = 'reserving' THEN 0 ELSE 1 END LIMIT 1";
+
 /**
  * Backfills `community_members.email_normalized` using JS Unicode case-folding
- * (`normalizeContactEmail`) for rows where it is `NULL`.
+ * (`normalizeContactEmail`) for rows where it is `NULL`. Uses cursor pagination
+ * on `id` so concurrent updates cannot cause an early exit.
  */
 export async function backfillMemberNormalizedEmails(
   db: ResendD1DatabaseLike,
@@ -133,14 +138,22 @@ export async function backfillMemberNormalizedEmails(
     throw new RangeError("batchSize must be a positive safe integer");
   }
   let total = 0;
+  let lastId: string | null = null;
   for (;;) {
-    const batch = await db
-      .prepare("SELECT id, email FROM community_members WHERE email_normalized IS NULL LIMIT ?")
-      .bind(batchSize)
-      .all<{ id: string; email: string }>();
+    const batch: ResendD1Result<{ id: string; email: string }> =
+      lastId === null
+        ? await db
+            .prepare("SELECT id, email FROM community_members WHERE email_normalized IS NULL ORDER BY id LIMIT ?")
+            .bind(batchSize)
+            .all<{ id: string; email: string }>()
+        : await db
+            .prepare(
+              "SELECT id, email FROM community_members WHERE email_normalized IS NULL AND id > ? ORDER BY id LIMIT ?",
+            )
+            .bind(lastId, batchSize)
+            .all<{ id: string; email: string }>();
     const rows = batch.results ?? [];
     if (rows.length === 0) break;
-    let updated = 0;
     for (const row of rows) {
       const res = await db
         .prepare(
@@ -149,13 +162,36 @@ export async function backfillMemberNormalizedEmails(
         .bind(normalizeContactEmail(row.email), row.id, row.email)
         .run();
       if ((res.meta?.changes ?? 0) > 0) {
-        updated += 1;
         total += 1;
       }
+      lastId = row.id;
     }
-    if (rows.length < batchSize || updated === 0) break;
+    if (rows.length < batchSize) break;
   }
   return total;
+}
+
+async function backfillMemberNormalizedEmailsBounded(
+  db: ResendD1DatabaseLike,
+): Promise<void> {
+  const batch = await db
+    .prepare("SELECT id, email FROM community_members WHERE email_normalized IS NULL ORDER BY id LIMIT ?")
+    .bind(INLINE_BACKFILL_LIMIT + 1)
+    .all<{ id: string; email: string }>();
+  const rows = batch.results ?? [];
+  if (rows.length > INLINE_BACKFILL_LIMIT) {
+    throw new Error(
+      "Unbackfilled community_members.email_normalized rows exceed inline limit; run backfillMemberNormalizedEmails() before syncSlotResendContactGuarded()",
+    );
+  }
+  for (const row of rows) {
+    await db
+      .prepare(
+        "UPDATE community_members SET email_normalized = ? WHERE id = ? AND email = ? AND email_normalized IS NULL",
+      )
+      .bind(normalizeContactEmail(row.email), row.id, row.email)
+      .run();
+  }
 }
 
 /**
@@ -822,7 +858,7 @@ export async function syncSlotResendContactGuarded(
   const emailHash = await emailSha256Hex(normalized);
   const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
   if (useMemberTables) {
-    await backfillMemberNormalizedEmails(db);
+    await backfillMemberNormalizedEmailsBounded(db);
   }
 
   const countUsedSlots = async (): Promise<number> => {
@@ -927,7 +963,8 @@ export async function syncSlotResendContactGuarded(
           `SELECT m.resend_sync_status, mp.newsletter_opt_in
            FROM community_members m
            LEFT JOIN member_preferences mp ON mp.member_id = m.id
-           WHERE m.email_normalized = ?`,
+           WHERE m.email_normalized = ?
+           ${MEMBER_PRECEDENCE_ORDER}`,
         )
         .bind(normalized)
         .first<{ resend_sync_status: string; newsletter_opt_in: number | null }>();
@@ -983,7 +1020,8 @@ export async function syncSlotResendContactGuarded(
         `SELECT m.resend_sync_status, mp.newsletter_opt_in
          FROM community_members m
          LEFT JOIN member_preferences mp ON mp.member_id = m.id
-         WHERE m.email_normalized = ?`,
+         WHERE m.email_normalized = ?
+         ${MEMBER_PRECEDENCE_ORDER}`,
       )
       .bind(normalized)
       .first<{ resend_sync_status: string; newsletter_opt_in: number | null }>();
@@ -1012,7 +1050,8 @@ export async function syncSlotResendContactGuarded(
         `SELECT m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
          FROM community_members m
          LEFT JOIN member_preferences mp ON mp.member_id = m.id
-         WHERE m.email_normalized = ?`,
+         WHERE m.email_normalized = ?
+         ${MEMBER_PRECEDENCE_ORDER}`,
       )
       .bind(normalized)
       .first<{ resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();
@@ -1133,7 +1172,8 @@ export async function syncSlotResendContactGuarded(
           `SELECT m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
            FROM community_members m
            LEFT JOIN member_preferences mp ON mp.member_id = m.id
-           WHERE m.email_normalized = ?`,
+           WHERE m.email_normalized = ?
+           ${MEMBER_PRECEDENCE_ORDER}`,
         )
         .bind(normalized)
         .first<{ resend_synced: number; resend_sync_status: string; newsletter_opt_in: number | null }>();

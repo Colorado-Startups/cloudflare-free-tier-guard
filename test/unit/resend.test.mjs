@@ -123,6 +123,16 @@ test("RFC 5322 MIME builder rejects header injection in from/to/messageId and om
   assert.ok(!blankFromName.includes("=?utf-8?B??="));
   assert.ok(blankFromName.includes("To: <User@Éxample.org>\r\n"));
 
+  const apostrophe = buildRawPlainTextEmail({
+    from: "noreply@example.org",
+    to: "o'connor@example.org",
+    subject: "Hello",
+    bodyText: "Body",
+    date: new Date("2026-12-01T00:00:00.000Z"),
+    messageId: "msg-apos@example.org",
+  });
+  assert.ok(apostrophe.includes("To: <o'connor@example.org>\r\n"));
+
   const badAddresses = [
     "",
     "no-at-sign",

@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   RESEND_GUARD_MIGRATION_SQL,
   RESEND_MEMBER_SYNC_SCHEMA_SQL,
+  backfillMemberNormalizedEmails,
   emailSha256Hex,
   isEmailSuppressed,
   reconcilePendingResendPreferences,
@@ -746,5 +747,49 @@ describe("internationalized email matching via email_normalized (#24)", () => {
       .prepare("SELECT email_normalized FROM community_members WHERE id = 'm-i18n'")
       .first<{ email_normalized: string | null }>();
     expect(afterEmailChange?.email_normalized).toBeNull();
+  });
+
+  it("cursor-paginates backfillMemberNormalizedEmails, bounds inline backfill, and resolves Unicode collisions", async () => {
+    const db = dbHandle();
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: "ct_ok" }), { status: 201 });
+
+    // Seed 30 unbackfilled members (> INLINE_BACKFILL_LIMIT of 25).
+    for (let i = 0; i < 30; i += 1) {
+      await seedMember(`m-bulk-${String(i).padStart(2, "0")}`, `Bulk${i}@Éxample.org`);
+    }
+    await expect(
+      syncSlotResendContactGuarded(db, TEST_ENV, { email: "new@example.org" }, { contactCap: 50, now: t0, fetchImpl }),
+    ).rejects.toThrow(/backfillMemberNormalizedEmails/);
+
+    // Explicit cursor-paginated backfill completes all 30 even with small batchSize.
+    const count = await backfillMemberNormalizedEmails(db, 4);
+    expect(count).toBe(30);
+    const remaining = await db
+      .prepare("SELECT COUNT(*) AS n FROM community_members WHERE email_normalized IS NULL")
+      .first<{ n: number }>();
+    expect(remaining?.n).toBe(0);
+
+    // Unicode collision: pending variant inserted before synced variant still resolves to synced (not cap_deferred).
+    await seedMember("m-col-a", "User@Éxample.org", 1, "pending", 0);
+    await seedMember("m-col-b", "user@éxample.org", 1, "synced", 1);
+    const colRes = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "user@éxample.org" },
+      { contactCap: 50, now: t0, fetchImpl },
+    );
+    expect(colRes).toEqual({ status: "synced", outcome: "ok" });
+
+    // Suppression takes precedence over synced variant.
+    await seedMember("m-col-c", "USER@ÉXAMPLE.ORG", 0, "suppressed", 0);
+    const supColRes = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "user@éxample.org" },
+      { contactCap: 50, now: t0, fetchImpl },
+    );
+    expect(supColRes).toEqual({ status: "suppressed", outcome: null });
   });
 });
