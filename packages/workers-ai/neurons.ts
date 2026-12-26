@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Conservative Workers AI Neuron estimator and UTC period helpers (zero node:* imports).
 
+import { getWorkersAiModel } from "./catalog.js";
+
 export const WORKERS_AI_FREE_NEURONS = 10_000;
 export const DEFAULT_SAFE_DAILY_NEURON_CAP = 9_000;
 export const CANCEL_MARGIN_TOKENS = 256;
 export const DEFAULT_OUTPUT_TOKENS = 16_384;
-export const CHARS_PER_TOKEN = 3;
+export const CHARS_PER_TOKEN = 1;
+export const MESSAGE_OVERHEAD_TOKENS = 16;
+export const SEQUENCE_OVERHEAD_TOKENS = 4;
 
 export interface ModelNeuronRate {
   readonly inputPerMillion: number;
@@ -176,18 +180,318 @@ export function measureInputChars(input: unknown): number {
   return chars;
 }
 
+const UNBOUNDED_PAYLOAD_KEYS = new Set([
+  "audio",
+  "image",
+  "images",
+  "image_b64",
+  "image_url",
+  "mask",
+  "multipart",
+  "video",
+  "file",
+  "files",
+  "blob",
+]);
+
+const MULTIMODAL_PART_TYPES = new Set([
+  "image",
+  "image_url",
+  "input_image",
+  "audio",
+  "input_audio",
+  "video",
+  "file",
+]);
+
+const MULTIMODAL_PART_KEYS = new Set([
+  "image_url",
+  "image",
+  "audio",
+  "input_audio",
+  "video",
+  "file",
+  "data",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+function isBinaryOrStream(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
+  if (typeof ReadableStream !== "undefined" && value instanceof ReadableStream) return true;
+  if (typeof FormData !== "undefined" && value instanceof FormData) return true;
+  if (typeof Blob !== "undefined" && value instanceof Blob) return true;
+  return false;
+}
+
+function assertNoBinaryOrStream(value: unknown, label: string, seen = new WeakSet<object>()): void {
+  if (!value || typeof value !== "object") return;
+  if (isBinaryOrStream(value)) {
+    throw new TypeError(`${label} contains binary or stream data that cannot be safely bounded`);
+  }
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoBinaryOrStream(value[i], `${label}[${i}]`, seen);
+    }
+    return;
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    assertNoBinaryOrStream((value as Record<string, unknown>)[key], `${label}.${key}`, seen);
+  }
+}
+
+function countNonNegativeTokenIds(values: readonly unknown[], label: string): number {
+  if (values.length === 0) {
+    throw new TypeError(`${label} token-ID array must be non-empty`);
+  }
+  for (let i = 0; i < values.length; i += 1) {
+    const id = values[i];
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 0) {
+      throw new TypeError(`${label}[${i}] must be a non-negative safe integer token ID`);
+    }
+  }
+  return values.length + SEQUENCE_OVERHEAD_TOKENS;
+}
+
+function countTokenIdMatrix(value: unknown, label: string): number {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new TypeError(`${label} must be a non-empty token-ID array`);
+  }
+  if (typeof value[0] === "number") {
+    return countNonNegativeTokenIds(value, label);
+  }
+  if (Array.isArray(value[0])) {
+    let tokens = 0;
+    for (let i = 0; i < value.length; i += 1) {
+      const inner = value[i];
+      if (!Array.isArray(inner)) {
+        throw new TypeError(`${label}[${i}] must be a token-ID array`);
+      }
+      tokens += countNonNegativeTokenIds(inner, `${label}[${i}]`);
+    }
+    return tokens;
+  }
+  throw new TypeError(`${label} must be number[] or number[][]`);
+}
+
+function countTokenIdOrTextField(value: unknown, label: string): number {
+  if (typeof value === "string") {
+    return estimateUtf8Tokens(value);
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new TypeError(`${label} must be a string or non-empty array of strings/token IDs`);
+  }
+  if (typeof value[0] === "number") {
+    return countNonNegativeTokenIds(value, label);
+  }
+  let tokens = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i];
+    if (typeof item === "string") {
+      tokens += estimateUtf8Tokens(item) + SEQUENCE_OVERHEAD_TOKENS;
+    } else if (Array.isArray(item)) {
+      tokens += countNonNegativeTokenIds(item, `${label}[${i}]`);
+    } else {
+      throw new TypeError(`${label}[${i}] must be a string or token-ID array`);
+    }
+  }
+  return tokens;
+}
+
+function measureMessageTokens(message: unknown, label: string): number {
+  if (!isPlainObject(message)) {
+    throw new TypeError(`Workers AI ${label} must be a plain object`);
+  }
+  let tokens = MESSAGE_OVERHEAD_TOKENS;
+  const { content, role, ...rest } = message;
+  if (role !== undefined) {
+    if (typeof role !== "string") {
+      throw new TypeError(`Workers AI ${label}.role must be a string`);
+    }
+    tokens += estimateUtf8Tokens(role);
+  }
+  if (typeof content === "string") {
+    tokens += estimateUtf8Tokens(content);
+  } else if (content === null || content === undefined) {
+    // Empty content allowed (e.g. assistant tool-call message).
+  } else if (Array.isArray(content)) {
+    for (let j = 0; j < content.length; j += 1) {
+      const part = content[j];
+      if (typeof part === "string") {
+        tokens += estimateUtf8Tokens(part);
+      } else if (isPlainObject(part)) {
+        const partType = typeof part.type === "string" ? part.type.toLowerCase() : undefined;
+        if (partType !== undefined && MULTIMODAL_PART_TYPES.has(partType)) {
+          throw new TypeError(`Workers AI multimodal message part "${partType}" cannot be safely bounded`);
+        }
+        for (const key of Object.keys(part)) {
+          if (MULTIMODAL_PART_KEYS.has(key) && part[key] !== undefined) {
+            throw new TypeError(`Workers AI message part field "${key}" cannot be safely bounded`);
+          }
+        }
+        if ((partType === undefined || partType === "text") && typeof part.text === "string") {
+          tokens += estimateUtf8Tokens(part.text) + 4;
+        } else {
+          throw new TypeError(`Workers AI ${label}.content[${j}] cannot be safely bounded`);
+        }
+      } else {
+        throw new TypeError(`Workers AI ${label}.content[${j}] must be a string or text part object`);
+      }
+    }
+  } else {
+    throw new TypeError(`Workers AI ${label}.content must be a string, array, or null`);
+  }
+  if (Object.keys(rest).length > 0) {
+    assertNoBinaryOrStream(rest, label);
+    const json = JSON.stringify(rest);
+    if (json === undefined) {
+      throw new TypeError(`Workers AI ${label} cannot be serialized`);
+    }
+    tokens += estimateUtf8Tokens(json);
+  }
+  return tokens;
+}
+
+/**
+ * Conservatively counts worst-case input tokens (UTF-8 bytes = 1 token/byte plus
+ * message/sequence overhead, and direct counts for numeric token-ID arrays).
+ * Fails closed with TypeError on non-text/unbounded or malformed payloads.
+ */
+export function measureInputTokens(input: unknown): number {
+  if (!isPlainObject(input)) {
+    throw new TypeError("Workers AI payload must be a plain object");
+  }
+  for (const key of Object.keys(input)) {
+    const val = input[key];
+    if (val === undefined) continue;
+    if (UNBOUNDED_PAYLOAD_KEYS.has(key)) {
+      throw new TypeError(`Workers AI payload field "${key}" cannot be safely bounded`);
+    }
+    if (isBinaryOrStream(val)) {
+      throw new TypeError(`Workers AI payload field "${key}" contains binary or stream data`);
+    }
+  }
+
+  for (const capKey of ["max_tokens", "max_completion_tokens", "max_output_tokens"] as const) {
+    const capVal = input[capKey];
+    if (capVal !== undefined) {
+      if (typeof capVal !== "number" || !Number.isSafeInteger(capVal) || capVal <= 0) {
+        throw new TypeError(`Workers AI payload field "${capKey}" must be a positive safe integer`);
+      }
+    }
+  }
+
+  let hasBoundableInput = false;
+  let tokens = 0;
+
+  if (input.messages !== undefined) {
+    if (!Array.isArray(input.messages) || input.messages.length === 0) {
+      throw new TypeError("Workers AI payload messages must be a non-empty array");
+    }
+    hasBoundableInput = true;
+    if (Array.isArray(input.messages[0])) {
+      for (let i = 0; i < input.messages.length; i += 1) {
+        const conversation = input.messages[i];
+        if (!Array.isArray(conversation) || conversation.length === 0) {
+          throw new TypeError(`Workers AI messages[${i}] must be a non-empty conversation array`);
+        }
+        for (let j = 0; j < conversation.length; j += 1) {
+          tokens += measureMessageTokens(conversation[j], `messages[${i}][${j}]`);
+        }
+      }
+    } else {
+      for (let i = 0; i < input.messages.length; i += 1) {
+        tokens += measureMessageTokens(input.messages[i], `messages[${i}]`);
+      }
+    }
+  }
+
+  if (input.prompt !== undefined) {
+    if (typeof input.prompt !== "string") {
+      throw new TypeError("Workers AI payload prompt must be a string");
+    }
+    hasBoundableInput = true;
+    tokens += estimateUtf8Tokens(input.prompt);
+  }
+
+  for (const sysKey of ["system", "instructions"] as const) {
+    const val = input[sysKey];
+    if (val !== undefined) {
+      if (typeof val !== "string") {
+        throw new TypeError(`Workers AI payload ${sysKey} must be a string`);
+      }
+      tokens += estimateUtf8Tokens(val) + MESSAGE_OVERHEAD_TOKENS;
+    }
+  }
+
+  if (input.text !== undefined) {
+    hasBoundableInput = true;
+    tokens += countTokenIdOrTextField(input.text, "text");
+  }
+
+  if (input.input !== undefined) {
+    hasBoundableInput = true;
+    tokens += countTokenIdOrTextField(input.input, "input");
+  }
+
+  if (input.input_ids !== undefined) {
+    hasBoundableInput = true;
+    tokens += countTokenIdMatrix(input.input_ids, "input_ids");
+  }
+
+  if (input.tokens !== undefined) {
+    hasBoundableInput = true;
+    tokens += countTokenIdMatrix(input.tokens, "tokens");
+  }
+
+  for (const jsonKey of ["tools", "response_format", "guided_json"] as const) {
+    const val = input[jsonKey];
+    if (val !== undefined) {
+      assertNoBinaryOrStream(val, jsonKey);
+      const json = JSON.stringify(val);
+      if (json === undefined) {
+        throw new TypeError(`Workers AI payload field "${jsonKey}" cannot be serialized`);
+      }
+      tokens += estimateUtf8Tokens(json);
+    }
+  }
+
+  if (!hasBoundableInput) {
+    throw new TypeError("Workers AI payload has no boundable text or token input");
+  }
+
+  return tokens;
+}
+
 export function outputCeilingOf(input: unknown): number | null {
   if (!input || typeof input !== "object") return null;
-  const record = input as { max_tokens?: unknown; max_completion_tokens?: unknown };
-  const set = [record.max_tokens, record.max_completion_tokens].filter(
+  const record = input as {
+    max_tokens?: unknown;
+    max_completion_tokens?: unknown;
+    max_output_tokens?: unknown;
+  };
+  const set = [record.max_tokens, record.max_completion_tokens, record.max_output_tokens].filter(
     (n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0,
   );
   return set.length > 0 ? Math.max(...set) : null;
 }
 
 export function worstCaseNeurons(model: string, input: unknown): number {
+  const entry = getWorkersAiModel(model);
+  if (entry && (entry.task === "image" || entry.task === "speech")) {
+    throw new TypeError("Workers AI non-token model cost cannot be safely bounded");
+  }
   const rate = neuronRateFor(model);
-  const inputTokens = tokensFromChars(measureInputChars(input)) + rate.templateTokens;
+  const inputTokens = measureInputTokens(input) + rate.templateTokens;
   const outputTokens = rate.outputPerMillion === 0 ? 0 : (outputCeilingOf(input) ?? DEFAULT_OUTPUT_TOKENS);
   return Math.max(1, neuronsForTokens(model, inputTokens, outputTokens));
 }
@@ -216,7 +520,7 @@ export function abandonedNeurons(
   read: { frames: number; chars: number },
 ): number {
   const rate = neuronRateFor(model);
-  const inputTokens = tokensFromChars(measureInputChars(input)) + rate.templateTokens;
-  const outputTokens = Math.max(read.frames, tokensFromChars(read.chars)) + CANCEL_MARGIN_TOKENS;
+  const inputTokens = measureInputTokens(input) + rate.templateTokens;
+  const outputTokens = Math.max(read.frames, Math.max(0, read.chars) * 3) + CANCEL_MARGIN_TOKENS;
   return Math.min(worstCaseNeurons(model, input), neuronsForTokens(model, inputTokens, outputTokens));
 }
