@@ -10,6 +10,7 @@ import {
   recordEmailSuppression,
   syncResendContactGuarded,
   syncSlotResendContactGuarded,
+  unsubscribeResendContact,
   type ResendD1DatabaseLike,
 } from "../../packages/resend/index.ts";
 
@@ -207,14 +208,14 @@ describe("resend guard in workerd D1", () => {
     expect(called).toBe(false);
   });
 
-  it("reconcilePendingResendPreferences respects email_suppressions and does not count suppressed as failed", async () => {
+  it("reconcilePendingResendPreferences retries remote unsubscribe for ledger-suppressed members (#12)", async () => {
     const db = dbHandle();
     await seedMember("m-sup-rec", "suprec@example.org", 1, "error", 1);
     await recordEmailSuppression(db, "suprec@example.org", "user_unsubscribed");
-    let called = false;
-    const fetchImpl: typeof fetch = async () => {
-      called = true;
-      return new Response(JSON.stringify({ id: "ct_bad" }), { status: 201 });
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push(`${init?.method ?? "GET"} ${String(input)}`);
+      return new Response(JSON.stringify({ id: "ct_unsub" }), { status: 200 });
     };
 
     const counts = await reconcilePendingResendPreferences(db, TEST_ENV, {
@@ -222,7 +223,310 @@ describe("resend guard in workerd D1", () => {
       fetchImpl,
     });
     expect(counts).toEqual({ synced: 0, unsubscribed: 1, deferred: 0, failed: 0 });
+    expect(calls).toEqual(["PATCH https://api.resend.com/contacts/suprec%40example.org"]);
+    const row = await db
+      .prepare("SELECT resend_sync_status FROM community_members WHERE id = 'm-sup-rec'")
+      .first<{ resend_sync_status: string }>();
+    expect(row?.resend_sync_status).toBe("suppressed");
+  });
+
+  it("retries failed compensating unsubscribe on reconciliation before marking suppressed (#12)", async () => {
+    const db = dbHandle();
+    await seedMember("m-comp", "comp@example.org", 1, "pending", 0);
+    let patchStatus = 503;
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push(`${init?.method ?? "GET"} ${String(input)}`);
+      if (init?.method === "POST") {
+        await recordEmailSuppression(db, "comp@example.org", "bounce");
+        return new Response(JSON.stringify({ id: "ct_comp" }), { status: 201 });
+      }
+      return new Response(JSON.stringify({}), { status: patchStatus });
+    };
+
+    const first = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-comp", email: "comp@example.org", optedIn: true },
+      { now: new Date("2026-12-02T00:00:00.000Z"), fetchImpl },
+    );
+    expect(first).toBe("error");
+    const afterFail = await db
+      .prepare("SELECT resend_synced, resend_sync_status FROM community_members WHERE id = 'm-comp'")
+      .first<{ resend_synced: number; resend_sync_status: string }>();
+    expect(afterFail).toEqual({ resend_synced: 1, resend_sync_status: "error" });
+
+    // Still failing at Resend -> stays 'error', counted as failed.
+    const retryFail = await reconcilePendingResendPreferences(db, TEST_ENV, {
+      now: new Date("2026-12-02T00:05:00.000Z"),
+      fetchImpl,
+    });
+    expect(retryFail).toEqual({ synced: 0, unsubscribed: 0, deferred: 0, failed: 1 });
+    const stillError = await db
+      .prepare("SELECT resend_sync_status FROM community_members WHERE id = 'm-comp'")
+      .first<{ resend_sync_status: string }>();
+    expect(stillError?.resend_sync_status).toBe("error");
+
+    // Resend recovers -> PATCH succeeds, then marked 'suppressed'.
+    patchStatus = 200;
+    const retryOk = await reconcilePendingResendPreferences(db, TEST_ENV, {
+      now: new Date("2026-12-02T00:10:00.000Z"),
+      fetchImpl,
+    });
+    expect(retryOk).toEqual({ synced: 0, unsubscribed: 1, deferred: 0, failed: 0 });
+    expect(calls.filter((c) => c === "PATCH https://api.resend.com/contacts/comp%40example.org")).toHaveLength(3);
+    const finalRow = await db
+      .prepare("SELECT resend_sync_status FROM community_members WHERE id = 'm-comp'")
+      .first<{ resend_sync_status: string }>();
+    expect(finalRow?.resend_sync_status).toBe("suppressed");
+  });
+
+  it("keeps member capacity reserved on uncertain timeout and expired lease (#10)", async () => {
+    const db = dbHandle();
+    await seedMember("m1", "timeout@example.org", 1, "pending", 0);
+    await seedMember("m2", "next@example.org", 1, "pending", 0);
+    let remoteCreated = false;
+    let shouldTimeout = true;
+    const fetchImpl: typeof fetch = async () => {
+      remoteCreated = true;
+      if (shouldTimeout) {
+        throw new Error("timeout after remote create");
+      }
+      return new Response(JSON.stringify({ id: "ct_ok" }), { status: 201 });
+    };
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+
+    const first = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m1", email: "timeout@example.org", optedIn: true },
+      { contactCap: 1, now: t0, fetchImpl },
+    );
+    expect(remoteCreated).toBe(true);
+    expect(first).toBe("failed");
+
+    const m1Row = await db
+      .prepare("SELECT resend_synced, resend_sync_status, resend_slot_owner FROM community_members WHERE id = 'm1'")
+      .first<{ resend_synced: number; resend_sync_status: string; resend_slot_owner: string | null }>();
+    expect(m1Row).toEqual({ resend_synced: 1, resend_sync_status: "failed", resend_slot_owner: null });
+
+    // Second signup is blocked at cap 1.
+    const blocked = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m2", email: "next@example.org", optedIn: true },
+      { contactCap: 1, now: t0, fetchImpl },
+    );
+    expect(blocked).toBe("cap_deferred");
+
+    // Retry reclaims the reserved slot and succeeds.
+    shouldTimeout = false;
+    const retried = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m1", email: "timeout@example.org", optedIn: true },
+      { contactCap: 1, now: new Date("2026-12-02T00:02:00.000Z"), fetchImpl },
+    );
+    expect(retried).toBe("synced");
+
+    // Expired reserving lease also retains capacity.
+    await db
+      .prepare("UPDATE community_members SET resend_sync_status = 'reserving', resend_claim_token = 'old', resend_claim_expires_at = ? WHERE id = 'm1'")
+      .bind("2026-12-02T00:01:00.000Z")
+      .run();
+    const stillBlocked = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m2", email: "next@example.org", optedIn: true },
+      { contactCap: 1, now: new Date("2026-12-02T00:05:00.000Z"), fetchImpl },
+    );
+    expect(stillBlocked).toBe("cap_deferred");
+  });
+
+  it("keeps slot capacity reserved on uncertain timeout and expired lease, releasing only on definitive failure (#10)", async () => {
+    const db = dbHandle();
+    let mode: "timeout" | "invalid" | "ok" = "timeout";
+    const fetchImpl: typeof fetch = async () => {
+      if (mode === "timeout") {
+        throw new Error("network timeout after remote create");
+      }
+      if (mode === "invalid") {
+        return new Response(JSON.stringify({ error: "invalid" }), { status: 422 });
+      }
+      return new Response(JSON.stringify({ id: "ct_slot" }), { status: 201 });
+    };
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+
+    const first = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "slot1@example.org" },
+      { contactCap: 1, now: t0, fetchImpl },
+    );
+    expect(first).toEqual({ status: "failed", outcome: "delivery" });
+
+    // Slot row remains reserved and blocks a second email at cap 1.
+    const slotCount = await db
+      .prepare("SELECT COUNT(*) AS n FROM resend_contact_slots")
+      .first<{ n: number }>();
+    expect(slotCount?.n).toBe(1);
+
+    const blocked = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "slot2@example.org" },
+      { contactCap: 1, now: t0, fetchImpl },
+    );
+    expect(blocked).toEqual({ status: "cap_deferred", outcome: null });
+
+    // Simulate expired reserving lease on slot1: slot2 stays blocked, slot1 reclaims and succeeds.
+    const slot1Hash = await emailSha256Hex("slot1@example.org");
+    await db
+      .prepare("UPDATE resend_contact_slots SET claim_token = 'expired-tok', claim_expires_at = ? WHERE email_sha256 = ?")
+      .bind("2026-12-02T00:01:00.000Z", slot1Hash)
+      .run();
+    const stillBlocked = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "slot2@example.org" },
+      { contactCap: 1, now: new Date("2026-12-02T00:05:00.000Z"), fetchImpl },
+    );
+    expect(stillBlocked).toEqual({ status: "cap_deferred", outcome: null });
+
+    mode = "ok";
+    const reclaimed = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "slot1@example.org" },
+      { contactCap: 1, now: new Date("2026-12-02T00:05:00.000Z"), fetchImpl },
+    );
+    expect(reclaimed).toEqual({ status: "synced", outcome: "ok" });
+
+    // Definitive 422 failure on a fresh slot releases capacity so another email can use it.
+    await db.prepare("DELETE FROM resend_contact_slots").run();
+    mode = "invalid";
+    const defFail = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "bad@example.org" },
+      { contactCap: 1, now: t0, fetchImpl },
+    );
+    expect(defFail).toEqual({ status: "failed", outcome: "invalid" });
+    const afterInvalid = await db
+      .prepare("SELECT COUNT(*) AS n FROM resend_contact_slots")
+      .first<{ n: number }>();
+    expect(afterInvalid?.n).toBe(0);
+
+    mode = "ok";
+    const slot2Ok = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "slot2@example.org" },
+      { contactCap: 1, now: t0, fetchImpl },
+    );
+    expect(slot2Ok).toEqual({ status: "synced", outcome: "ok" });
+  });
+
+  it("blocks slotless suppressed member without verified re-opt-in (#11)", async () => {
+    const db = dbHandle();
+    await seedMember("m-never", "never@example.org", 1, "pending", 0);
+    const unsubRes = await unsubscribeResendContact(
+      db,
+      TEST_ENV,
+      { memberId: "m-never", email: "never@example.org" },
+      {
+        now: new Date("2026-12-02T00:00:00.000Z"),
+        fetchImpl: async () => new Response(null, { status: 404 }),
+      },
+    );
+    expect(unsubRes).toBe("ok");
+
+    let called = false;
+    const fetchImpl: typeof fetch = async () => {
+      called = true;
+      return new Response(JSON.stringify({ id: "ct_reopt" }), { status: 201 });
+    };
+
+    const blocked = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-never", email: "never@example.org", optedIn: true },
+      { now: new Date("2026-12-02T00:01:00.000Z"), fetchImpl },
+    );
+    expect(blocked).toBe("suppressed");
     expect(called).toBe(false);
+
+    // Explicit verified re-opt-in still works when newsletter_opt_in = 1.
+    const allowed = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-never", email: "never@example.org", optedIn: true, allowVerifiedReoptIn: true },
+      { now: new Date("2026-12-02T00:02:00.000Z"), fetchImpl },
+    );
+    expect(allowed).toBe("synced");
+    expect(called).toBe(true);
+  });
+
+  it("transfers anonymous slot ownership on uncertain member sync failure and blocks member-suppressed slot reclaim", async () => {
+    const db = dbHandle();
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+    const email = "handoff@example.org";
+    const emailHash = await emailSha256Hex(email);
+    await db
+      .prepare(
+        "INSERT INTO resend_contact_slots (email_sha256, status, claim_token, claim_expires_at, created_at, updated_at) VALUES (?, 'synced', NULL, NULL, ?, ?)",
+      )
+      .bind(emailHash, t0.toISOString(), t0.toISOString())
+      .run();
+    await seedMember("m-handoff", email, 1, "pending", 0);
+
+    const failStatus = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-handoff", email, optedIn: true },
+      {
+        contactCap: 1,
+        now: t0,
+        fetchImpl: async () => {
+          throw new Error("timeout after create");
+        },
+      },
+    );
+    expect(failStatus).toBe("failed");
+    const countRow = await db
+      .prepare("SELECT (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots) AS n")
+      .first<{ n: number }>();
+    expect(countRow?.n).toBe(1);
+
+    // Reclaiming an expired reserving slot for a member-suppressed address must not POST /contacts.
+    await db
+      .prepare(
+        "INSERT INTO resend_contact_slots (email_sha256, status, claim_token, claim_expires_at, created_at, updated_at) VALUES (?, 'reserving', 'old', ?, ?, ?)",
+      )
+      .bind(await emailSha256Hex("msup@example.org"), "2026-12-01T00:00:00.000Z", t0.toISOString(), t0.toISOString())
+      .run();
+    await seedMember("m-sup-slot", "msup@example.org", 0, "suppressed", 0);
+    const methods: string[] = [];
+    const reclaimRes = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "msup@example.org" },
+      {
+        contactCap: 2,
+        now: t0,
+        fetchImpl: async (_url, init) => {
+          methods.push(init?.method ?? "GET");
+          return new Response(null, { status: 200 });
+        },
+      },
+    );
+    expect(reclaimRes).toEqual({ status: "suppressed", outcome: null });
+    expect(methods).toEqual(["PATCH"]);
+    const msupSlot = await db
+      .prepare("SELECT status FROM resend_contact_slots WHERE email_sha256 = ?")
+      .bind(await emailSha256Hex("msup@example.org"))
+      .first<{ status: string }>();
+    expect(msupSlot?.status).toBe("synced");
   });
 
   it("compensating unsubscribe updates status even when a concurrent opt-out flips preference", async () => {
