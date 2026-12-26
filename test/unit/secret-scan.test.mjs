@@ -61,6 +61,35 @@ test("secret_scan.sh fails closed with exit 2 when GITLEAKS_CONFIG is missing (#
   }
 });
 
+test("secret_scan.sh omits --config when GITLEAKS_CONFIG is unset and fails closed when empty (#18)", () => {
+  const temp = mkdtempSync(join(tmpdir(), "cfg-secret-scan-env-"));
+  try {
+    const unsetArgsFile = join(temp, "unset-args.txt");
+    const emptyArgsFile = join(temp, "empty-args.txt");
+    const unsetStub = createStubGitleaks(temp, unsetArgsFile, 0);
+
+    const envUnset = { ...process.env, GITLEAKS: unsetStub };
+    delete envUnset.GITLEAKS_CONFIG;
+    const unsetRes = spawnSync("bash", [SCAN_SCRIPT, REPO_ROOT], {
+      env: envUnset,
+      encoding: "utf8",
+    });
+    assert.equal(unsetRes.status, 0, unsetRes.stderr);
+    const unsetArgs = readFileSync(unsetArgsFile, "utf8").trim().split("\n");
+    assert.equal(unsetArgs.includes("--config"), false, `unexpected --config in args: ${unsetArgs.join(" ")}`);
+
+    const emptyStub = createStubGitleaks(temp, emptyArgsFile, 0);
+    const emptyRes = spawnSync("bash", [SCAN_SCRIPT, REPO_ROOT], {
+      env: { ...process.env, GITLEAKS: emptyStub, GITLEAKS_CONFIG: "" },
+      encoding: "utf8",
+    });
+    assert.equal(emptyRes.status, 2);
+    assert.equal(existsSync(emptyArgsFile), false, "gitleaks must not run when GITLEAKS_CONFIG is empty");
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test("secret-scan workflow extracts base-branch scanner and config into $RUNNER_TEMP on PRs (#18)", () => {
   const yml = readFileSync(WORKFLOW_PATH, "utf8");
   assert.match(yml, /EVENT_NAME:\s*\$\{\{\s*github\.event_name\s*\}\}/);

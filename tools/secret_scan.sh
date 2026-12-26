@@ -17,8 +17,8 @@ scan() {
     echo "secret_scan.sh: set GITLEAKS to the gitleaks binary" >&2
     return 2
   fi
-  if [ -n "${GITLEAKS_CONFIG:-}" ]; then
-    if [ ! -f "$GITLEAKS_CONFIG" ] || [ ! -r "$GITLEAKS_CONFIG" ]; then
+  if [ "${GITLEAKS_CONFIG+x}" = x ]; then
+    if [ -z "$GITLEAKS_CONFIG" ] || [ ! -f "$GITLEAKS_CONFIG" ] || [ ! -r "$GITLEAKS_CONFIG" ]; then
       echo "secret_scan.sh: GITLEAKS_CONFIG is not a readable file: $GITLEAKS_CONFIG" >&2
       return 2
     fi
@@ -38,7 +38,7 @@ scan() {
     echo "Scanning every ancestor of $head."
   fi
   rc=0
-  "$GITLEAKS" git "${config_args[@]}" --no-banner --redact --verbose --exit-code 7 --log-opts="$range" "$repo" || rc=$?
+  "$GITLEAKS" git ${config_args[@]+"${config_args[@]}"} --no-banner --redact --verbose --exit-code 7 --log-opts="$range" "$repo" || rc=$?
   case "$rc" in
     0) return 0 ;;
     7) return 1 ;;
@@ -79,13 +79,16 @@ self_test() {
     || { echo "  FAIL setup"; rm -rf "$outer"; return 1; }
   c3="$(git -C "$t" rev-parse HEAD)"
   want "a key in the pull request's own commits fails, though deleted" 1 "$c0" "$c3"
-  printf '[allowlist]\npaths = ['"'''"'.*'"'''"']\n' > "$t/.gitleaks.toml" && git -C "$t" add .gitleaks.toml && git -C "$t" commit -qm weaken \
+  git -C "$t" checkout -q -b weak "$c3" && printf '[allowlist]\npaths = ['"'''"'.*'"'''"']\n' > "$t/.gitleaks.toml" && git -C "$t" add .gitleaks.toml && git -C "$t" commit -qm weaken \
     || { echo "  FAIL setup"; rm -rf "$outer"; return 1; }
-  c3="$(git -C "$t" rev-parse HEAD)"
-  rc=0; GITLEAKS_CONFIG="$trusted_cfg" scan "$t" "$c0" "$c3" >/dev/null 2>&1 || rc=$?
+  local c4
+  c4="$(git -C "$t" rev-parse HEAD)"
+  rc=0; GITLEAKS_CONFIG="$trusted_cfg" scan "$t" "$c0" "$c4" >/dev/null 2>&1 || rc=$?
   if [ "$rc" = 1 ]; then echo "  OK   trusted GITLEAKS_CONFIG overrides weakened repo config: exit $rc"; else echo "  FAIL trusted GITLEAKS_CONFIG: exit $rc, expected 1"; wrong=$((wrong + 1)); fi
   rc=0; GITLEAKS_CONFIG="$t/does-not-exist.toml" scan "$t" "$c0" "$c1" >/dev/null 2>&1 || rc=$?
   if [ "$rc" = 2 ]; then echo "  OK   missing GITLEAKS_CONFIG fails closed: exit $rc"; else echo "  FAIL missing GITLEAKS_CONFIG: exit $rc, expected 2"; wrong=$((wrong + 1)); fi
+  rc=0; GITLEAKS_CONFIG="" scan "$t" "$c0" "$c1" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" = 2 ]; then echo "  OK   empty GITLEAKS_CONFIG fails closed: exit $rc"; else echo "  FAIL empty GITLEAKS_CONFIG: exit $rc, expected 2"; wrong=$((wrong + 1)); fi
   git -C "$t" checkout -q main && git -C "$t" merge -q --no-ff -m merge pr \
     || { echo "  FAIL setup"; rm -rf "$outer"; return 1; }
   want "a push to main reads main's whole history" 1 "" ""
