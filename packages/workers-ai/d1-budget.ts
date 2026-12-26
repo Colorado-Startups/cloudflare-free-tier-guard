@@ -95,6 +95,14 @@ function ceilNonNegativeAmount(amount: number): number | null {
   return Number.isSafeInteger(rounded) ? rounded : null;
 }
 
+function floorNonNegativeLimit(limit: number): number | null {
+  if (typeof limit !== "number" || !Number.isFinite(limit) || limit < 0) {
+    return null;
+  }
+  const rounded = Math.floor(limit);
+  return Number.isSafeInteger(rounded) ? rounded : null;
+}
+
 /**
  * Single-statement atomic D1 reservation. Returns true only when `used + amount <= limit`.
  * Fails closed (false) on invalid amounts, non-positive limits, or amounts exceeding limit.
@@ -104,7 +112,7 @@ export async function reserveD1Budget(
   input: D1BudgetReservation,
 ): Promise<boolean> {
   const n = ceilNonNegativeAmount(input.amount);
-  const limit = ceilNonNegativeAmount(input.limit);
+  const limit = floorNonNegativeLimit(input.limit);
   if (n === null || limit === null || n <= 0 || limit <= 0 || n > limit) {
     return false;
   }
@@ -131,7 +139,7 @@ export async function reserveD1BudgetAll(
   const merged = new Map<string, { meter: string; period: string; amount: number; limit: number }>();
   for (const item of items) {
     const n = ceilNonNegativeAmount(item.amount);
-    const limit = ceilNonNegativeAmount(item.limit);
+    const limit = floorNonNegativeLimit(item.limit);
     if (n === null || limit === null || n <= 0 || limit <= 0) {
       return false;
     }
@@ -255,6 +263,7 @@ export function tapSseUsage(
   const decoder = new TextDecoder();
   const read: StreamUsageRead = { usage: null, frames: 0, chars: 0 };
   let buffer = "";
+  let settled = false;
 
   const scan = (line: string): void => {
     if (!line.startsWith("data:") || line.includes("[DONE]")) return;
@@ -283,19 +292,27 @@ export function tapSseUsage(
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       const { done, value } = await reader.read();
+      if (settled) {
+        return;
+      }
       if (!done) {
         take(value);
         controller.enqueue(value);
         return;
       }
+      settled = true;
       take();
       await handlers.onEnd(read);
       controller.close();
     },
     cancel(reason) {
+      const shouldSettle = !settled;
+      settled = true;
       const settle = (async () => {
         await reader.cancel(reason).catch(() => undefined);
-        await handlers.onCancel(read);
+        if (shouldSettle) {
+          await handlers.onCancel(read);
+        }
       })().catch((err: unknown) => {
         console.error("spend_cancel_failed", err instanceof Error ? err.name : typeof err);
       });
@@ -307,10 +324,19 @@ export function tapSseUsage(
 
 /**
  * True only when a Workers AI error was refused before execution (no Neurons billed).
- * 5xx, timeouts, and unknown errors return false so worst-case holds stay intact.
+ * 5xx, timeouts, aborts, and unknown errors return false so worst-case holds stay intact.
  */
 export function isRefusedUnbilledError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const record = error as { status?: unknown; statusCode?: unknown; name?: unknown };
+    if (typeof record.status === "number" && record.status >= 500) return false;
+    if (typeof record.statusCode === "number" && record.statusCode >= 500) return false;
+    if (record.name === "TimeoutError" || record.name === "AbortError") return false;
+  }
   const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  if (/TimeoutError|AbortError|timed?\s*out|\b5\d{2}\b/i.test(text)) {
+    return false;
+  }
   return /\b(?:3036|3040|400|401|403|404|405|409|413|415|422|429)\b|capacity|too many requests|rate.?limit/i.test(text);
 }
 

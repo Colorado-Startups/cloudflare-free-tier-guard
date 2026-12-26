@@ -240,4 +240,48 @@ test("Llama Guard parser and grounding checker fail closed", () => {
     }),
     { grounded: false, why: "unsupported", echoed: [] },
   );
+  assert.deepEqual(
+    checkGrounding({
+      answer: "Hallucinated citation [unknown-id].",
+      citedIds: ["unknown-id"],
+      retrieved,
+      asked: ["question"],
+    }),
+    { grounded: false, why: "unsupported", echoed: [] },
+  );
+});
+
+test("tapSseUsage settles exactly once when cancelled during in-flight pull", async () => {
+  let resolveRead;
+  let onEndCalls = 0;
+  let onCancelCalls = 0;
+  const racingStream = {
+    getReader() {
+      return {
+        read() {
+          return new Promise((resolve) => {
+            resolveRead = () => resolve({ done: true, value: undefined });
+          });
+        },
+        async cancel() {
+          resolveRead?.();
+        },
+      };
+    },
+  };
+  const wrapped = tapSseUsage(racingStream, {
+    onEnd: async () => {
+      onEndCalls += 1;
+    },
+    onCancel: async () => {
+      onCancelCalls += 1;
+    },
+  });
+  const reader = wrapped.getReader();
+  const pendingRead = reader.read();
+  await Promise.resolve();
+  await reader.cancel("aborted mid-stream");
+  await pendingRead;
+  assert.equal(onEndCalls, 0);
+  assert.equal(onCancelCalls, 1);
 });

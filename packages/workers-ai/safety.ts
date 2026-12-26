@@ -162,7 +162,8 @@ export function checkGrounding(input: GroundingInput): GroundingResult {
   if (echoed.length > 0) {
     return { grounded: false, why: "echo", echoed };
   }
-  if (input.citedIds.length > 0) {
+  const retrievedIds = new Set(input.retrieved.map((item) => item.id));
+  if (input.citedIds.some((id) => retrievedIds.has(id))) {
     return { grounded: true, by: "id" };
   }
   if (input.retrieved.some((item) => namesRetrievedItem(input.answer, item))) {

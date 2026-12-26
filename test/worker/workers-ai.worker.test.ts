@@ -133,11 +133,35 @@ describe("atomic D1 Workers AI Neuron caps & zero-retry client (CFG-2)", () => {
     ).rejects.toThrow("3036");
     expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBe(40);
 
-    // 4. Ambiguous 500 keeps worst-case hold
+    // 3b. Cancelled SSE stream settles once to abandonedNeurons (no double-refund)
+    const cancelBinding = createMeteredWorkersAiBinding(
+      {
+        async run() {
+          return new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"content":"partial"}\n\n'));
+            },
+          });
+        },
+      },
+      db,
+      { dailyNeuronCap: 9_000, now },
+    );
+    const cancelStream = (await cancelBinding.run("@cf/openai/gpt-oss-20b", {
+      messages: [{ role: "user", content: "cancel-me" }],
+      max_tokens: 2_000,
+    })) as ReadableStream<Uint8Array>;
+    const cancelReader = cancelStream.getReader();
+    await cancelReader.read();
+    await cancelReader.cancel("client closed");
+    const afterCancel = await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" });
+    expect(afterCancel).toBeGreaterThan(40);
+
+    // 4. Ambiguous 500 (including misleading "400 ms") keeps worst-case hold
     const errBinding = createMeteredWorkersAiBinding(
       {
         async run() {
-          throw new Error("500 internal error");
+          throw new Error("500 internal error after 400 ms");
         },
       },
       db,
@@ -149,7 +173,7 @@ describe("atomic D1 Workers AI Neuron caps & zero-retry client (CFG-2)", () => {
         max_tokens: 1_000,
       }),
     ).rejects.toThrow("500");
-    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBeGreaterThan(40);
+    expect(await getD1BudgetUsed(db, { meter: "neurons", period: "2026-12-26" })).toBeGreaterThan(afterCancel);
 
     // 5. Blocks non-@cf/, PRC models, and gateway options
     await expect(jsonBinding.run("openai/gpt-5", {})).rejects.toThrow(ModelRefusedError);
