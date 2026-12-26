@@ -10,7 +10,10 @@ import {
   linesText,
   rollUp,
   sha256Hex,
+  tablePageKey,
+  type TableRecord,
 } from "./layout.js";
+import type { BackupR2BucketLike } from "./r2.js";
 
 export interface BackupD1Result<T = unknown> {
   readonly results?: readonly T[] | undefined;
@@ -35,10 +38,19 @@ export interface SchemaEntry {
   readonly sql: string;
 }
 
+export interface ForeignKeySpec {
+  readonly table: string;
+  readonly from: readonly string[];
+  readonly to: readonly string[];
+}
+
 export interface TablePlan {
   readonly name: string;
   readonly columns: readonly string[];
   readonly rowidAlias: string | null;
+  readonly rowidColumn?: string | null | undefined;
+  readonly primaryKey?: readonly string[] | undefined;
+  readonly foreignKeys?: readonly ForeignKeySpec[] | undefined;
   readonly derived: boolean;
 }
 
@@ -54,6 +66,7 @@ export interface D1Options {
 }
 
 const FTS5_SHADOWS = ["_data", "_idx", "_content", "_docsize", "_config"] as const;
+const HIDDEN_ROWID_ALIASES = ["rowid", "_rowid_", "oid"] as const;
 const MAX_PARAMS = 100;
 const BATCH_SIZE = 50;
 
@@ -126,6 +139,57 @@ function parentsFirst(names: readonly string[], parents: ReadonlyMap<string, rea
   return ordered;
 }
 
+interface ForeignKeyRow {
+  id: number;
+  seq: number;
+  table: string;
+  from: string;
+  to: string | null;
+}
+
+async function foreignKeysOf(
+  db: BackupD1DatabaseLike,
+  table: string,
+): Promise<{ id: number; table: string; from: string[]; to: (string | null)[] }[]> {
+  const res = await db
+    .prepare('SELECT id, seq, "table", "from", "to" FROM pragma_foreign_key_list(?1) ORDER BY id, seq')
+    .bind(table)
+    .all<ForeignKeyRow>();
+  const grouped = new Map<number, { id: number; table: string; from: string[]; to: (string | null)[] }>();
+  for (const row of res.results ?? []) {
+    let entry = grouped.get(row.id);
+    if (!entry) {
+      entry = { id: row.id, table: row.table, from: [], to: [] };
+      grouped.set(row.id, entry);
+    }
+    entry.from.push(row.from);
+    entry.to.push(row.to);
+  }
+  return [...grouped.values()];
+}
+
+function resolveRowidColumn(plan: TablePlan): string {
+  const declaredLower = new Set(plan.columns.map((column) => column.toLowerCase()));
+  if (plan.rowidColumn) {
+    if (plan.rowidAlias && plan.rowidColumn === plan.rowidAlias && plan.columns.includes(plan.rowidAlias)) {
+      return plan.rowidColumn;
+    }
+    if (
+      (HIDDEN_ROWID_ALIASES as readonly string[]).includes(plan.rowidColumn) &&
+      !declaredLower.has(plan.rowidColumn.toLowerCase())
+    ) {
+      return plan.rowidColumn;
+    }
+    throw new BackupError("without-rowid", "table plan has no verified SQLite rowid alias");
+  }
+  if (plan.rowidAlias) return plan.rowidAlias;
+  const unshadowed = HIDDEN_ROWID_ALIASES.find((alias) => !declaredLower.has(alias));
+  if (!unshadowed) {
+    throw new BackupError("without-rowid", "a table shadows rowid, _rowid_, and oid with no INTEGER PRIMARY KEY");
+  }
+  return unshadowed;
+}
+
 /** Reads the database schema, excluding internal tables, FTS5 shadow tables, and the marker table. */
 export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {}): Promise<Schema> {
   const derivedTables = opts.derivedTables ?? DEFAULT_BACKUP_POLICY.derivedTables;
@@ -133,6 +197,7 @@ export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {})
   const entries = (await ownEntries(db)).filter((entry) => entry.name !== markerTable);
   const plans = new Map<string, TablePlan>();
   const parents = new Map<string, string[]>();
+  const rawFks = new Map<string, { id: number; table: string; from: string[]; to: (string | null)[] }[]>();
 
   for (const table of entries.filter((entry) => entry.type === "table")) {
     if (/WITHOUT\s+ROWID/i.test(table.sql)) {
@@ -144,7 +209,7 @@ export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {})
     }
     const derived = derivedTables.includes(table.name);
     if (derived) {
-      plans.set(table.name, { name: table.name, columns: [], rowidAlias: null, derived });
+      plans.set(table.name, { name: table.name, columns: [], rowidAlias: null, rowidColumn: null, derived });
       continue;
     }
     const infoRes = await db
@@ -152,15 +217,51 @@ export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {})
       .bind(table.name)
       .all<{ name: string; type: string; pk: number }>();
     const info = infoRes.results ?? [];
-    const keys = info.filter((column) => column.pk > 0);
-    const rowidAlias = keys.length === 1 && keys[0]!.type.toUpperCase() === "INTEGER" ? keys[0]!.name : null;
+    const primaryKey = info
+      .filter((column) => column.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((column) => column.name);
+    let rowidAlias: string | null = null;
+    if (primaryKey.length === 1) {
+      const pkCol = info.find((column) => column.name === primaryKey[0]);
+      if (pkCol && pkCol.type.toUpperCase() === "INTEGER") {
+        // An INTEGER PRIMARY KEY DESC creates a 'pk' autoindex and is NOT a rowid alias.
+        const pkIndexRes = await db
+          .prepare("SELECT origin FROM pragma_index_list(?1) WHERE origin = 'pk'")
+          .bind(table.name)
+          .all<{ origin: string }>();
+        if ((pkIndexRes.results ?? []).length === 0) {
+          rowidAlias = pkCol.name;
+        }
+      }
+    }
+    const declaredLower = new Set(info.map((column) => column.name.toLowerCase()));
+    const rowidColumn = rowidAlias ?? HIDDEN_ROWID_ALIASES.find((alias) => !declaredLower.has(alias)) ?? null;
+    if (rowidColumn === null) {
+      throw new BackupError("without-rowid", "a table shadows rowid, _rowid_, and oid with no INTEGER PRIMARY KEY");
+    }
     plans.set(table.name, {
       name: table.name,
       columns: info.map((column) => column.name),
       rowidAlias,
+      rowidColumn,
+      primaryKey,
       derived,
     });
-    parents.set(table.name, await parentsOf(db, table.name));
+    const fks = await foreignKeysOf(db, table.name);
+    rawFks.set(table.name, fks);
+    parents.set(table.name, [...new Set(fks.map((fk) => fk.table))]);
+  }
+
+  const plansByLower = new Map([...plans.values()].map((plan) => [plan.name.toLowerCase(), plan]));
+  for (const [name, fks] of rawFks) {
+    const plan = plans.get(name)!;
+    const resolved: ForeignKeySpec[] = fks.map((fk) => {
+      const parentPlan = plansByLower.get(fk.table.toLowerCase());
+      const to = fk.to.map((col, idx) => col ?? parentPlan?.primaryKey?.[idx] ?? "");
+      return { table: fk.table, from: fk.from, to };
+    });
+    plans.set(name, { ...plan, foreignKeys: resolved });
   }
 
   return {
@@ -204,7 +305,7 @@ export interface DumpedTable {
   readonly hash: string;
 }
 
-/** Reads a table in rowid order, `pageSize` rows at a time, rolling up SHA-256 hashes per page. */
+/** Reads a table in true SQLite rowid order, `pageSize` rows at a time, rolling up SHA-256 hashes per page. */
 export async function dumpTable(
   db: BackupD1DatabaseLike,
   plan: TablePlan,
@@ -215,22 +316,31 @@ export async function dumpTable(
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     throw new BackupError("bad-config", "pageSize must be a positive safe integer");
   }
-  const select = `SELECT rowid AS "__rowid", ${plan.columns.map(quoteSqlIdentifier).join(", ")} FROM ${quoteSqlIdentifier(plan.name)}`;
+  const rowidSql = quoteSqlIdentifier(resolveRowidColumn(plan));
+  const select = `SELECT ${rowidSql} AS "__rowid", ${plan.columns.map(quoteSqlIdentifier).join(", ")} FROM ${quoteSqlIdentifier(plan.name)}`;
   const hashes: string[] = [];
   let rows = 0;
   let last: number | null = null;
   for (;;) {
     const statement: BackupD1PreparedStatementLike =
       last === null
-        ? db.prepare(`${select} ORDER BY rowid LIMIT ${pageSize}`)
-        : db.prepare(`${select} WHERE rowid > ?1 ORDER BY rowid LIMIT ${pageSize}`).bind(last);
+        ? db.prepare(`${select} ORDER BY ${rowidSql} LIMIT ${pageSize}`)
+        : db.prepare(`${select} WHERE ${rowidSql} > ?1 ORDER BY ${rowidSql} LIMIT ${pageSize}`).bind(last);
     const got = await statement.raw<unknown[]>();
     if (got.length === 0) break;
+    let prev: number | null = last;
+    for (const row of got) {
+      const rid = row[0];
+      if (typeof rid !== "number" || !Number.isSafeInteger(rid) || (prev !== null && rid <= prev)) {
+        throw new BackupError("bad-row", "table rowid values must be strictly increasing safe integers");
+      }
+      prev = rid;
+    }
     const text = linesText(got.map((row) => row.map(encodeValue)));
     hashes.push(await sha256Hex(text));
     await onPage?.(text, hashes.length - 1);
     rows += got.length;
-    last = Number(got[got.length - 1]![0]);
+    last = prev;
     if (got.length < pageSize) break;
   }
   return { rows, pages: hashes.length, hash: await rollUp(hashes) };
@@ -258,7 +368,8 @@ export async function restoreRows(db: BackupD1DatabaseLike, plan: TablePlan, tex
     .split("\n")
     .filter((line) => line !== "")
     .map((line) => (JSON.parse(line) as unknown[]).map(decodeValue));
-  const columns = plan.rowidAlias ? plan.columns : ["rowid", ...plan.columns];
+  const rowidColumn = resolveRowidColumn(plan);
+  const columns = plan.rowidAlias ? plan.columns : [rowidColumn, ...plan.columns];
   const perStatement = Math.floor(MAX_PARAMS / columns.length);
   if (perStatement < 1) {
     throw new BackupError("too-many-columns", "a table has more columns than one D1 query can bind");
@@ -314,4 +425,124 @@ export async function dropAll(db: BackupD1DatabaseLike): Promise<number> {
   ];
   if (statements.length > 1) await db.batch(statements);
   return tables.length;
+}
+
+function columnIndexMap(plan: TablePlan): Map<string, number> {
+  return new Map(plan.columns.map((column, index) => [column.toLowerCase(), index + 1]));
+}
+
+async function forEachTablePageRow(
+  backup: BackupR2BucketLike,
+  run: string,
+  plan: TablePlan,
+  record: TableRecord,
+  visit: (row: unknown[]) => void,
+): Promise<void> {
+  for (let page = 0; page < record.pages; page += 1) {
+    const object = await backup.get(tablePageKey(run, plan.name, page));
+    if (!object || !("text" in object)) {
+      throw new BackupError("rows-missing", `page ${page} of a copied table is missing`);
+    }
+    const text = await object.text();
+    for (const line of text.split("\n")) {
+      if (line === "") continue;
+      const parsed = JSON.parse(line) as unknown[];
+      if (!Array.isArray(parsed) || parsed.length !== plan.columns.length + 1) {
+        throw new BackupError("bad-row", "a copied row has the wrong number of values");
+      }
+      visit(parsed);
+    }
+  }
+}
+
+/**
+ * Verifies schema stability, primary-key uniqueness, and foreign-key referential
+ * integrity across the backed-up NDJSON pages before publishing `summary.json`.
+ */
+export async function verifyBackupConsistency(
+  db: BackupD1DatabaseLike,
+  backup: BackupR2BucketLike,
+  run: string,
+  schema: Schema,
+  records: readonly TableRecord[],
+  opts: D1Options = {},
+): Promise<void> {
+  const current = await readSchema(db, opts);
+  if (JSON.stringify(current.entries) !== JSON.stringify(schema.entries)) {
+    throw new BackupError("inconsistent-snapshot", "database schema changed during backup");
+  }
+
+  const plansByLower = new Map(schema.tables.map((plan) => [plan.name.toLowerCase(), plan]));
+  const recordsByLower = new Map(records.map((record) => [record.name.toLowerCase(), record]));
+  const parentKeyCache = new Map<string, Set<string>>();
+
+  for (const plan of schema.tables) {
+    if (plan.derived) continue;
+    const lowerName = plan.name.toLowerCase();
+    const record = recordsByLower.get(lowerName);
+    if (!record) {
+      throw new BackupError("inconsistent-snapshot", "table record is missing from backup snapshot");
+    }
+    const pkCols = plan.primaryKey ?? [];
+    const fks = plan.foreignKeys ?? [];
+    if (pkCols.length === 0 && fks.length === 0) continue;
+
+    const colIdx = columnIndexMap(plan);
+    const pkIndexes = pkCols.map((col) => colIdx.get(col.toLowerCase()));
+    if (pkIndexes.some((idx) => idx === undefined)) {
+      throw new BackupError("inconsistent-snapshot", "primary key column missing from table plan");
+    }
+
+    const fkChecks: { childIndexes: number[]; parentKeys: Set<string> }[] = [];
+    for (const fk of fks) {
+      const parentLower = fk.table.toLowerCase();
+      const parentPlan = plansByLower.get(parentLower);
+      const parentRecord = recordsByLower.get(parentLower);
+      if (!parentPlan || parentPlan.derived || !parentRecord) {
+        throw new BackupError("inconsistent-snapshot", "foreign key parent table missing from backup snapshot");
+      }
+      if (fk.from.length === 0 || fk.from.length !== fk.to.length || fk.to.some((col) => col === "")) {
+        throw new BackupError("inconsistent-snapshot", "foreign key columns could not be resolved");
+      }
+      const childIndexes = fk.from.map((col) => colIdx.get(col.toLowerCase()));
+      const parentColIdx = columnIndexMap(parentPlan);
+      const parentIndexes = fk.to.map((col) => parentColIdx.get(col.toLowerCase()));
+      if (childIndexes.some((idx) => idx === undefined) || parentIndexes.some((idx) => idx === undefined)) {
+        throw new BackupError("inconsistent-snapshot", "foreign key column missing from table plan");
+      }
+      const cacheKey = `${parentLower}\0${fk.to.map((col) => col.toLowerCase()).join("\0")}`;
+      let parentKeys = parentKeyCache.get(cacheKey);
+      if (!parentKeys) {
+        const keys = new Set<string>();
+        await forEachTablePageRow(backup, run, parentPlan, parentRecord, (prow) => {
+          keys.add(JSON.stringify(parentIndexes.map((idx) => prow[idx!])));
+        });
+        parentKeys = keys;
+        parentKeyCache.set(cacheKey, parentKeys);
+      }
+      fkChecks.push({ childIndexes: childIndexes as number[], parentKeys });
+    }
+
+    const seenPk = pkCols.length > 0 ? new Set<string>() : null;
+    await forEachTablePageRow(backup, run, plan, record, (row) => {
+      if (seenPk !== null) {
+        const tuple = pkIndexes.map((idx) => row[idx!]);
+        if (!tuple.some((value) => value === null)) {
+          const key = JSON.stringify(tuple);
+          if (seenPk.has(key)) {
+            throw new BackupError("inconsistent-snapshot", "duplicate primary key detected in backup snapshot");
+          }
+          seenPk.add(key);
+        }
+      }
+      for (const check of fkChecks) {
+        const tuple = check.childIndexes.map((idx) => row[idx]);
+        // SQLite MATCH SIMPLE: NULL in any FK column skips the constraint check.
+        if (tuple.some((value) => value === null)) continue;
+        if (!check.parentKeys.has(JSON.stringify(tuple))) {
+          throw new BackupError("inconsistent-snapshot", "foreign key reference missing in backup snapshot");
+        }
+      }
+    });
+  }
 }

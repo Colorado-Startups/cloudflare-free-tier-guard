@@ -8,6 +8,7 @@ import {
   assertValidMarkerTable,
   backupConfigProblems,
   blobKey,
+  copyPage,
   createBackupWorkflowStepAdapter,
   decodeValue,
   digestBody,
@@ -18,6 +19,7 @@ import {
   runIdAt,
   runStarted,
   sha256Hex,
+  utf8ByteLength,
   validateSources,
 } from "../../dist/packages/backup/index.js";
 
@@ -25,6 +27,7 @@ test("policy defaults, source validation, and markerTable validation fail closed
   assert.equal(DEFAULT_BACKUP_POLICY.storageCapBytes, 9_000_000_000);
   assert.equal(DEFAULT_BACKUP_POLICY.maxWritesPerRun, 100_000);
   assert.ok(BACKUP_ERROR_CODES.includes("storage-cap"));
+  assert.ok(BACKUP_ERROR_CODES.includes("inconsistent-snapshot"));
   assert.ok(BACKUP_ERROR_CODES.includes("target-not-empty"));
 
   assert.deepEqual(validateSources(["files", "assets"]), ["files", "assets"]);
@@ -151,4 +154,59 @@ test("backupConfigProblems validates isolation, routes, crons, workflow name, an
   assert.ok(problems.some((p) => p.includes("cron trigger")));
   assert.ok(problems.some((p) => p.includes("traces stay off")));
   assert.ok(problems.some((p) => p.includes("invocation logs stay off")));
+});
+
+test("copyPage charges serialized manifest UTF-8 bytes against storage budget (#27)", async () => {
+  const objBytes = new TextEncoder().encode("hi");
+  let puts = 0;
+  const makeBucket = (objects) => ({
+    async list() {
+      return { objects, truncated: false };
+    },
+    async head() {
+      return null;
+    },
+    async get() {
+      return {
+        key: "a.txt",
+        size: objBytes.byteLength,
+        etag: "etag1",
+        body: new ReadableStream({
+          start(c) {
+            c.enqueue(objBytes);
+            c.close();
+          },
+        }),
+      };
+    },
+    async put(key, value) {
+      puts += 1;
+      const size = typeof value === "string" ? utf8ByteLength(value) : objBytes.byteLength;
+      return { key, size, etag: "etag1" };
+    },
+    async delete() {},
+  });
+
+  const source = makeBucket([{ key: "a.txt", size: objBytes.byteLength, etag: "etag1" }]);
+  const backup = makeBucket([]);
+
+  // Object bytes (2) fit within budget (10), but manifest JSONL line exceeds remaining 8 bytes:
+  // must fail closed BEFORE uploading any blobs so retries cannot overshoot.
+  await assert.rejects(
+    () =>
+      copyPage(source, backup, "files", "20261201T000000Z-m1", 0, undefined, digestBody, {
+        bytes: 10,
+        writes: 5,
+      }),
+    (err) => err instanceof BackupError && err.code === "storage-cap",
+  );
+  assert.equal(puts, 0);
+
+  // Generous budget succeeds and reports exact manifestBytes.
+  const ok = await copyPage(source, backup, "files", "20261201T000000Z-m1", 0, undefined, digestBody, {
+    bytes: 1_000,
+    writes: 5,
+  });
+  assert.equal(ok.copiedBytes, 2);
+  assert.ok(ok.manifestBytes > 64);
 });

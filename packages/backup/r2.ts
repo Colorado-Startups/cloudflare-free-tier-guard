@@ -13,6 +13,7 @@ import {
   mapLimit,
   parseManifest,
   sha256Hex,
+  utf8ByteLength,
   type BackupCode,
   type ManifestLine,
 } from "./layout.js";
@@ -178,6 +179,7 @@ export interface CopiedPage {
   readonly bytes: number;
   readonly copied: number;
   readonly copiedBytes: number;
+  readonly manifestBytes: number;
   readonly skipped: number;
   readonly hash: string;
 }
@@ -213,10 +215,20 @@ export async function copyPage(
 
   const fresh = seen.filter((entry) => entry.held === null);
   const freshBytes = fresh.reduce((sum, entry) => sum + entry.object.size, 0);
-  if (freshBytes > budget.bytes) {
+  const estManifestBytes = utf8ByteLength(
+    linesText(
+      seen.map(({ object }) => ({
+        k: object.key,
+        e: object.etag,
+        n: object.size,
+        s: "0".repeat(64),
+      })),
+    ),
+  );
+  if (freshBytes + estManifestBytes > budget.bytes) {
     throw new BackupError(
       "storage-cap",
-      `${fresh.length} new objects (${freshBytes} bytes) would pass the free-tier storage cap`,
+      `${fresh.length} new objects (${freshBytes} bytes) plus manifest (${estManifestBytes} bytes) would pass the free-tier storage cap`,
     );
   }
   if (fresh.length + 1 > budget.writes) {
@@ -248,7 +260,21 @@ export async function copyPage(
 
   const kept = lines.filter((line): line is ManifestLine => line !== null);
   const copied = seen.filter((entry, index) => entry.held === null && lines[index] !== null);
+  const copiedBytes = copied.reduce((sum, entry) => sum + entry.object.size, 0);
   const text = linesText(kept);
+  const manifestBytes = utf8ByteLength(text);
+  if (copiedBytes + manifestBytes > budget.bytes) {
+    throw new BackupError(
+      "storage-cap",
+      `copying ${copiedBytes} object bytes plus ${manifestBytes} manifest bytes would pass the free-tier storage cap`,
+    );
+  }
+  if (copied.length + 1 > budget.writes) {
+    throw new BackupError(
+      "write-cap",
+      `writing ${copied.length} objects plus manifest would pass this run's write cap`,
+    );
+  }
   await backup.put(manifestKey(run, name, page), text, {
     httpMetadata: { contentType: "application/x-ndjson" },
   });
@@ -257,7 +283,8 @@ export async function copyPage(
     objects: kept.length,
     bytes: kept.reduce((sum, line) => sum + line.n, 0),
     copied: copied.length,
-    copiedBytes: copied.reduce((sum, entry) => sum + entry.object.size, 0),
+    copiedBytes,
+    manifestBytes,
     skipped: lines.length - kept.length,
     hash: await sha256Hex(text),
   };

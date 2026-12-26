@@ -13,6 +13,7 @@ import {
   readSchema,
   restoreRows,
   userTables,
+  verifyBackupConsistency,
   type BackupD1DatabaseLike,
   type Schema,
   type TablePlan,
@@ -33,6 +34,7 @@ import {
   schemaKey,
   summaryKey,
   tablePageKey,
+  utf8ByteLength,
   validateSources,
   type BackupPolicy,
   type RunSummary,
@@ -143,6 +145,19 @@ function assertSourceBuckets(env: BackupEnv, sources: readonly string[]): void {
   }
 }
 
+function assertPutBudget(
+  bytes: number,
+  budget: { readonly bytes: number; readonly writes: number },
+  artifact: string,
+): void {
+  if (bytes > budget.bytes) {
+    throw new BackupError("storage-cap", `writing ${artifact} (${bytes} bytes) would pass the free-tier storage cap`);
+  }
+  if (1 > budget.writes) {
+    throw new BackupError("write-cap", `writing ${artifact} would pass this run's write cap`);
+  }
+}
+
 export interface BackupOutput {
   readonly action: "backup";
   readonly run: string;
@@ -201,7 +216,7 @@ export async function runBackup(
           pageSize: policy.pageSize,
         }),
       );
-      used += done.copiedBytes;
+      used += done.copiedBytes + done.manifestBytes;
       writes += done.copied + 1;
       hashes.push(done.hash);
       total.objects += done.objects;
@@ -214,34 +229,64 @@ export async function runBackup(
     sourceResults[source] = { ...total, pages: hashes.length, hash: await rollUp(hashes) };
   }
 
-  const schema = await step.do("copy the database schema", async () => {
+  const schemaBudget = { bytes: policy.storageCapBytes - used, writes: policy.maxWritesPerRun - writes };
+  const schemaStep = await step.do("copy the database schema", async () => {
     const read = await readSchema(env.db, {
       derivedTables: policy.derivedTables,
       markerTable: policy.markerTable,
       pageSize: policy.pageSize,
     });
-    await env.backupBucket.put(schemaKey(run), JSON.stringify(read), {
+    const schemaText = JSON.stringify(read);
+    const bytes = utf8ByteLength(schemaText);
+    assertPutBudget(bytes, schemaBudget, "schema");
+    await env.backupBucket.put(schemaKey(run), schemaText, {
       httpMetadata: { contentType: "application/json" },
     });
-    return read.tables;
+    return { schema: read, bytes };
   });
+  used += schemaStep.bytes;
+  writes += 1;
+  const schema = schemaStep.schema.tables;
 
   const tables: TableRecord[] = [];
   for (const plan of schema.filter((table) => !table.derived)) {
-    const dumped = await step.do(`copy table ${plan.name}`, () =>
-      dumpTable(
+    const tableBudget = { bytes: policy.storageCapBytes - used, writes: policy.maxWritesPerRun - writes };
+    const dumped = await step.do(`copy table ${plan.name}`, async () => {
+      let writtenBytes = 0;
+      let writtenWrites = 0;
+      const result = await dumpTable(
         env.db,
         plan,
         async (text, page) => {
+          const pageBytes = utf8ByteLength(text);
+          assertPutBudget(
+            pageBytes,
+            { bytes: tableBudget.bytes - writtenBytes, writes: tableBudget.writes - writtenWrites },
+            `table ${plan.name} page ${page}`,
+          );
           await env.backupBucket.put(tablePageKey(run, plan.name, page), text, {
             httpMetadata: { contentType: "application/x-ndjson" },
           });
+          writtenBytes += pageBytes;
+          writtenWrites += 1;
         },
         policy.pageSize,
-      ),
-    );
-    tables.push({ name: plan.name, ...dumped });
+      );
+      return { ...result, writtenBytes, writtenWrites };
+    });
+    used += dumped.writtenBytes;
+    writes += dumped.writtenWrites;
+    tables.push({ name: plan.name, rows: dumped.rows, pages: dumped.pages, hash: dumped.hash });
   }
+
+  await step.do("verify database consistency", async () => {
+    await verifyBackupConsistency(env.db, env.backupBucket, run, schemaStep.schema, tables, {
+      derivedTables: policy.derivedTables,
+      markerTable: policy.markerTable,
+      pageSize: policy.pageSize,
+    });
+    return true;
+  });
 
   const summary: RunSummary = {
     version: 1,
@@ -259,12 +304,18 @@ export async function runBackup(
     ),
     tables,
   };
-  await step.do("write the summary", async () => {
-    await env.backupBucket.put(summaryKey(run), JSON.stringify(summary), {
+  const summaryBudget = { bytes: policy.storageCapBytes - used, writes: policy.maxWritesPerRun - writes };
+  const summaryBytes = await step.do("write the summary", async () => {
+    const summaryText = JSON.stringify(summary);
+    const bytes = utf8ByteLength(summaryText);
+    assertPutBudget(bytes, summaryBudget, "summary");
+    await env.backupBucket.put(summaryKey(run), summaryText, {
       httpMetadata: { contentType: "application/json" },
     });
-    return true;
+    return bytes;
   });
+  used += summaryBytes;
+  writes += 1;
   const pruned = await step.do("prune old runs", () =>
     pruneRuns(env.backupBucket, run, runTime, policy),
   );
