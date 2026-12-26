@@ -44,6 +44,16 @@ export interface ForeignKeySpec {
   readonly to: readonly string[];
 }
 
+export interface DerivedRebuildSpec {
+  readonly kind: "fts5";
+  readonly contentTable: string;
+}
+
+export interface RestoreGroup {
+  readonly tables: readonly TablePlan[];
+  readonly staged: boolean;
+}
+
 export interface TablePlan {
   readonly name: string;
   readonly columns: readonly string[];
@@ -52,6 +62,7 @@ export interface TablePlan {
   readonly primaryKey?: readonly string[] | undefined;
   readonly foreignKeys?: readonly ForeignKeySpec[] | undefined;
   readonly derived: boolean;
+  readonly derivedRebuild?: DerivedRebuildSpec | undefined;
 }
 
 export interface Schema {
@@ -90,6 +101,109 @@ export function assertValidMarkerTable(markerTable: string): string {
 
 const isInternal = (name: string): boolean => name.startsWith("_cf_") || name.startsWith("sqlite_");
 const isVirtual = (sql: string): boolean => /^\s*CREATE\s+VIRTUAL\s+TABLE/i.test(sql);
+const isUniqueIndex = (entry: SchemaEntry): boolean =>
+  entry.type === "index" && /^\s*CREATE\s+UNIQUE\s+INDEX\b/i.test(entry.sql);
+
+function unquoteSqlLiteral(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0]!;
+    const last = trimmed[trimmed.length - 1]!;
+    if ((first === "'" && last === "'") || (first === '"' && last === '"') || (first === "`" && last === "`")) {
+      const inner = trimmed.slice(1, -1);
+      return inner.replace(new RegExp(first + first, "g"), first);
+    }
+    if (first === "[" && last === "]") {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+function splitTopLevelSqlArgs(argsText: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < argsText.length; i += 1) {
+    const ch = argsText[i]!;
+    if (quote !== null) {
+      if (quote === "[") {
+        if (ch === "]") quote = null;
+      } else if (ch === quote) {
+        if (argsText[i + 1] === quote) {
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")" && depth > 0) {
+      depth -= 1;
+    } else if (ch === "," && depth === 0) {
+      parts.push(argsText.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(argsText.slice(start));
+  return parts;
+}
+
+/**
+ * Parses an external-content FTS5 `CREATE VIRTUAL TABLE` statement.
+ * Returns null for non-FTS5, internal-content, or contentless (`content=''`) tables.
+ */
+export function parseExternalContentFts5(sql: string): DerivedRebuildSpec | null {
+  const match = /^\s*CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[a-z0-9_]+)\s*\.\s*)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[a-z0-9_]+)\s+USING\s+fts5\s*\(/i.exec(
+    sql,
+  );
+  if (!match) return null;
+  const openIdx = match[0].length - 1;
+  let depth = 0;
+  let quote: string | null = null;
+  let closeIdx = -1;
+  for (let i = openIdx; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (quote !== null) {
+      if (quote === "[") {
+        if (ch === "]") quote = null;
+      } else if (ch === quote) {
+        if (sql[i + 1] === quote) {
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx === -1) return null;
+  const args = splitTopLevelSqlArgs(sql.slice(openIdx + 1, closeIdx));
+  for (const arg of args) {
+    const option = /^\s*content\s*=\s*([\s\S]+?)\s*$/i.exec(arg);
+    if (!option) continue;
+    const contentTable = unquoteSqlLiteral(option[1]!);
+    if (!contentTable) return null;
+    return { kind: "fts5", contentTable };
+  }
+  return null;
+}
 
 async function readMaster(db: BackupD1DatabaseLike): Promise<MasterRow[]> {
   const res = await db
@@ -209,7 +323,21 @@ export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {})
     }
     const derived = derivedTables.includes(table.name);
     if (derived) {
-      plans.set(table.name, { name: table.name, columns: [], rowidAlias: null, rowidColumn: null, derived });
+      const derivedRebuild = parseExternalContentFts5(table.sql);
+      if (derivedRebuild === null) {
+        throw new BackupError(
+          "unsupported-derived-table",
+          "a derived table has no supported rebuild rule",
+        );
+      }
+      plans.set(table.name, {
+        name: table.name,
+        columns: [],
+        rowidAlias: null,
+        rowidColumn: null,
+        derived,
+        derivedRebuild,
+      });
       continue;
     }
     const infoRes = await db
@@ -254,6 +382,18 @@ export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {})
   }
 
   const plansByLower = new Map([...plans.values()].map((plan) => [plan.name.toLowerCase(), plan]));
+  for (const plan of plans.values()) {
+    if (!plan.derived) continue;
+    const contentPlan = plan.derivedRebuild
+      ? plansByLower.get(plan.derivedRebuild.contentTable.toLowerCase())
+      : undefined;
+    if (!contentPlan || contentPlan.derived) {
+      throw new BackupError(
+        "unsupported-derived-table",
+        "derived FTS5 content table is missing or derived",
+      );
+    }
+  }
   for (const [name, fks] of rawFks) {
     const plan = plans.get(name)!;
     const resolved: ForeignKeySpec[] = fks.map((fk) => {
@@ -346,20 +486,208 @@ export async function dumpTable(
   return { rows, pages: hashes.length, hash: await rollUp(hashes) };
 }
 
-/** Creates tables in creation order, empty. */
+/** Creates tables and standalone unique indexes needed by foreign keys, empty. */
 export async function createTables(db: BackupD1DatabaseLike, entries: readonly SchemaEntry[]): Promise<void> {
   const tables = entries.filter((entry) => entry.type === "table");
   for (let i = 0; i < tables.length; i += BATCH_SIZE) {
     await db.batch(tables.slice(i, i + BATCH_SIZE).map((entry) => db.prepare(entry.sql)));
   }
+  const uniqueIndexes = entries.filter(isUniqueIndex);
+  for (let i = 0; i < uniqueIndexes.length; i += BATCH_SIZE) {
+    await db.batch(uniqueIndexes.slice(i, i + BATCH_SIZE).map((entry) => db.prepare(entry.sql)));
+  }
 }
 
-/** Creates indexes, triggers, and views after rows are inserted so triggers do not fire on restored rows. */
+/** Creates non-unique indexes, triggers, and views after rows are inserted so triggers do not fire on restored rows. */
 export async function createRest(db: BackupD1DatabaseLike, entries: readonly SchemaEntry[]): Promise<void> {
-  const rest = entries.filter((entry) => entry.type !== "table");
+  const rest = entries.filter((entry) => entry.type !== "table" && !isUniqueIndex(entry));
   for (let i = 0; i < rest.length; i += BATCH_SIZE) {
     await db.batch(rest.slice(i, i + BATCH_SIZE).map((entry) => db.prepare(entry.sql)));
   }
+}
+
+/**
+ * Rebuilds and verifies supported derived tables (external-content FTS5).
+ * Fails closed with `unsupported-derived-table` if a derived table lacks a supported rebuild rule.
+ */
+export async function rebuildDerivedTables(
+  db: BackupD1DatabaseLike,
+  derivedPlans: readonly TablePlan[],
+): Promise<void> {
+  for (const plan of derivedPlans) {
+    if (plan.derivedRebuild?.kind !== "fts5") {
+      throw new BackupError(
+        "unsupported-derived-table",
+        "a derived table has no supported rebuild rule",
+      );
+    }
+    const quoted = quoteSqlIdentifier(plan.name);
+    await db.prepare(`INSERT INTO ${quoted}(${quoted}) VALUES('rebuild')`).run();
+    await db.prepare(`INSERT INTO ${quoted}(${quoted}) VALUES('integrity-check')`).run();
+  }
+}
+
+/**
+ * Groups non-derived tables into strongly connected components (Tarjan) in
+ * parents-first topological order. Marks self-referencing tables and multi-table
+ * FK cycles as `staged: true` so all rows load atomically inside one `db.batch`.
+ */
+export function groupRestoreTables(tables: readonly TablePlan[]): RestoreGroup[] {
+  const active = tables.filter((plan) => !plan.derived);
+  const byLower = new Map(active.map((plan) => [plan.name.toLowerCase(), plan]));
+  const indexMap = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: TablePlan[] = [];
+  const groups: RestoreGroup[] = [];
+  let nextIndex = 0;
+
+  const visit = (plan: TablePlan): void => {
+    const key = plan.name.toLowerCase();
+    indexMap.set(key, nextIndex);
+    lowlink.set(key, nextIndex);
+    nextIndex += 1;
+    stack.push(plan);
+    onStack.add(key);
+
+    for (const fk of plan.foreignKeys ?? []) {
+      const parentKey = fk.table.toLowerCase();
+      const parent = byLower.get(parentKey);
+      if (!parent || parentKey === key) continue;
+      if (!indexMap.has(parentKey)) {
+        visit(parent);
+        lowlink.set(key, Math.min(lowlink.get(key)!, lowlink.get(parentKey)!));
+      } else if (onStack.has(parentKey)) {
+        lowlink.set(key, Math.min(lowlink.get(key)!, indexMap.get(parentKey)!));
+      }
+    }
+
+    if (lowlink.get(key) === indexMap.get(key)) {
+      const component: TablePlan[] = [];
+      for (;;) {
+        const node = stack.pop()!;
+        const nodeKey = node.name.toLowerCase();
+        onStack.delete(nodeKey);
+        component.push(node);
+        if (nodeKey === key) break;
+      }
+      const selfRef =
+        component.length === 1 &&
+        (component[0]!.foreignKeys ?? []).some(
+          (fk) => fk.table.toLowerCase() === component[0]!.name.toLowerCase(),
+        );
+      groups.push({ tables: component, staged: component.length > 1 || selfRef });
+    }
+  };
+
+  for (const plan of active) {
+    if (!indexMap.has(plan.name.toLowerCase())) {
+      visit(plan);
+    }
+  }
+  return groups;
+}
+
+export function stageTableName(index: number, usedLower: ReadonlySet<string>): string {
+  let candidate = `__backup_stage_${index}`;
+  let suffix = 0;
+  while (usedLower.has(candidate.toLowerCase())) {
+    suffix += 1;
+    candidate = `__backup_stage_${index}_${suffix}`;
+  }
+  return candidate;
+}
+
+function stageRowidColumn(plan: TablePlan): string {
+  const colsLower = new Set(plan.columns.map((column) => column.toLowerCase()));
+  let candidate = "__backup_rowid";
+  let suffix = 0;
+  while (colsLower.has(candidate.toLowerCase())) {
+    suffix += 1;
+    candidate = `__backup_rowid_${suffix}`;
+  }
+  return candidate;
+}
+
+/** Creates an idempotent untyped staging table for a self-referencing or cyclic FK restore group. */
+export async function createStageTable(
+  db: BackupD1DatabaseLike,
+  stageName: string,
+  plan: TablePlan,
+): Promise<void> {
+  const ridCol = quoteSqlIdentifier(stageRowidColumn(plan));
+  const dataCols = plan.columns.map((column) => quoteSqlIdentifier(column));
+  const defs = [`${ridCol} INTEGER PRIMARY KEY`, ...dataCols];
+  await db.prepare(`CREATE TABLE IF NOT EXISTS ${quoteSqlIdentifier(stageName)} (${defs.join(", ")})`).run();
+}
+
+/** Loads one NDJSON page into an untyped staging table with `INSERT OR REPLACE` for retry safety. */
+export async function restoreRowsToStage(
+  db: BackupD1DatabaseLike,
+  stageName: string,
+  plan: TablePlan,
+  text: string,
+): Promise<number> {
+  const rows = text
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => (JSON.parse(line) as unknown[]).map(decodeValue));
+  const columns = [stageRowidColumn(plan), ...plan.columns];
+  const perStatement = Math.floor(MAX_PARAMS / columns.length);
+  if (perStatement < 1) {
+    throw new BackupError("too-many-columns", "a table has more columns than one D1 query can bind");
+  }
+  const statements: BackupD1PreparedStatementLike[] = [];
+  for (let i = 0; i < rows.length; i += perStatement) {
+    const chunk = rows.slice(i, i + perStatement);
+    const tuple = `(${columns.map(() => "?").join(", ")})`;
+    const values = chunk.flatMap((row) => {
+      if (row.length !== plan.columns.length + 1) {
+        throw new BackupError("bad-row", "a copied row has the wrong number of values");
+      }
+      return row;
+    });
+    statements.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO ${quoteSqlIdentifier(stageName)} (${columns.map(quoteSqlIdentifier).join(", ")}) VALUES ${chunk.map(() => tuple).join(", ")}`,
+        )
+        .bind(...values),
+    );
+  }
+  for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+    await db.batch(statements.slice(i, i + BATCH_SIZE));
+  }
+  return rows.length;
+}
+
+/**
+ * Atomically copies all staged tables in an SCC into their target tables under
+ * `PRAGMA defer_foreign_keys = true`, then drops the staging tables in the same batch.
+ */
+export async function commitStagedTables(
+  db: BackupD1DatabaseLike,
+  items: readonly { readonly plan: TablePlan; readonly stageName: string }[],
+): Promise<void> {
+  if (items.length === 0) return;
+  const statements: BackupD1PreparedStatementLike[] = [db.prepare("PRAGMA defer_foreign_keys = true")];
+  for (const { plan, stageName } of items) {
+    const rowidColumn = resolveRowidColumn(plan);
+    const stageRidCol = stageRowidColumn(plan);
+    const targetCols = plan.rowidAlias ? plan.columns : [rowidColumn, ...plan.columns];
+    const stageCols = plan.rowidAlias ? plan.columns : [stageRidCol, ...plan.columns];
+    statements.push(
+      db.prepare(
+        `INSERT INTO ${quoteSqlIdentifier(plan.name)} (${targetCols.map(quoteSqlIdentifier).join(", ")}) ` +
+          `SELECT ${stageCols.map(quoteSqlIdentifier).join(", ")} FROM ${quoteSqlIdentifier(stageName)} ` +
+          `ORDER BY ${quoteSqlIdentifier(stageRidCol)}`,
+      ),
+    );
+  }
+  for (const { stageName } of items) {
+    statements.push(db.prepare(`DROP TABLE IF EXISTS ${quoteSqlIdentifier(stageName)}`));
+  }
+  await db.batch(statements);
 }
 
 /** Inserts one backed-up NDJSON page with original rowids preserved and deferred foreign keys. */

@@ -249,4 +249,147 @@ describe("D1 + R2 backup Workflow in workerd", () => {
     expect(await b.backupBucket.head(summaryKey("20261201T000000Z-race"))).toBeNull();
     await expect(runDrill(b, directStep, "20261201T000000Z-race", tools, opts)).rejects.toThrow("no-run");
   });
+
+  it("restores parent/child tables when parent key uses a standalone CREATE UNIQUE INDEX without replaying triggers (#30)", async () => {
+    const b = getEnv();
+    await b.db.prepare("CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL)").run();
+    await b.db.prepare("CREATE TABLE accounts (id INTEGER PRIMARY KEY, code TEXT NOT NULL)").run();
+    await b.db.prepare("CREATE UNIQUE INDEX idx_accounts_code ON accounts(code)").run();
+    await b.db
+      .prepare("CREATE TABLE invoices (id INTEGER PRIMARY KEY, account_code TEXT NOT NULL REFERENCES accounts(code))")
+      .run();
+    await b.db
+      .prepare("CREATE TRIGGER trg_invoice_audit AFTER INSERT ON invoices BEGIN INSERT INTO audit_log (note) VALUES (NEW.account_code); END")
+      .run();
+    await b.db.prepare("INSERT INTO accounts (id, code) VALUES (1, 'ACME')").run();
+    await b.db.prepare("INSERT INTO invoices (id, account_code) VALUES (10, 'ACME')").run();
+
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+    const opts = { sources: ["files"] };
+    const backed = await runBackup(b, directStep, "20261201T000000Z-uirq", tools, opts);
+    const drill = await runDrill(b, directStep, backed.run, tools, opts);
+    expect(drill.ok).toBe(true);
+    expect(drill.d1?.mismatched).toEqual([]);
+
+    await dropAll(b.db);
+    const restored = await runRestore(b, directStep, backed.run, ["d1"], tools, opts);
+    expect(restored.ok).toBe(true);
+    const audits = await b.db.prepare("SELECT COUNT(*) AS n FROM audit_log").all<{ n: number }>();
+    expect(audits.results?.[0]?.n).toBe(1);
+  });
+
+  it("restores self-referencing and cyclic FK tables with pageSize 1 via SCC staging (#31)", async () => {
+    const b = getEnv();
+    await b.db
+      .prepare("CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES nodes(id), label TEXT NOT NULL)")
+      .run();
+    await b.db.batch([
+      b.db.prepare("PRAGMA defer_foreign_keys = true"),
+      b.db.prepare("INSERT INTO nodes (id, parent_id, label) VALUES (1, 2, 'child-first')"),
+      b.db.prepare("INSERT INTO nodes (id, parent_id, label) VALUES (2, NULL, 'root-second')"),
+    ]);
+
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+    const opts = { sources: ["files"], pageSize: 1 };
+    const backed = await runBackup(b, directStep, "20261201T000000Z-self", tools, opts);
+    const drill = await runDrill(b, directStep, backed.run, tools, opts);
+    expect(drill.ok).toBe(true);
+    expect(drill.d1?.mismatched).toEqual([]);
+
+    await dropAll(b.db);
+    const restored = await runRestore(b, directStep, backed.run, ["d1"], tools, opts);
+    expect(restored.ok).toBe(true);
+    const nodes = await b.db.prepare("SELECT id, parent_id, label FROM nodes ORDER BY id").all<{ id: number; parent_id: number | null; label: string }>();
+    expect(nodes.results).toEqual([
+      { id: 1, parent_id: 2, label: "child-first" },
+      { id: 2, parent_id: null, label: "root-second" },
+    ]);
+
+    // Multi-table FK cycle across teams <-> members with pageSize 1.
+    await dropAll(b.db);
+    await b.db.prepare("CREATE TABLE teams (id INTEGER PRIMARY KEY, lead_id INTEGER NOT NULL REFERENCES members(id))").run();
+    await b.db.prepare("CREATE TABLE members (id INTEGER PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES teams(id))").run();
+    await b.db.batch([
+      b.db.prepare("PRAGMA defer_foreign_keys = true"),
+      b.db.prepare("INSERT INTO teams (id, lead_id) VALUES (1, 10), (2, 20)"),
+      b.db.prepare("INSERT INTO members (id, team_id) VALUES (10, 1), (20, 2)"),
+    ]);
+    const cycBacked = await runBackup(b, directStep, "20261201T000000Z-cyc", tools, opts);
+    const cycDrill = await runDrill(b, directStep, cycBacked.run, tools, opts);
+    expect(cycDrill.ok).toBe(true);
+    expect(cycDrill.d1?.mismatched).toEqual([]);
+
+    await dropAll(b.db);
+    const cycRestored = await runRestore(b, directStep, cycBacked.run, ["d1"], tools, opts);
+    expect(cycRestored.ok).toBe(true);
+    expect((await b.db.prepare("SELECT id, lead_id FROM teams ORDER BY id").all()).results).toEqual([
+      { id: 1, lead_id: 10 },
+      { id: 2, lead_id: 20 },
+    ]);
+    expect((await b.db.prepare("SELECT id, team_id FROM members ORDER BY id").all()).results).toEqual([
+      { id: 10, team_id: 1 },
+      { id: 20, team_id: 2 },
+    ]);
+  });
+
+  it("rebuilds and verifies external-content FTS5 tables on drill and restore, and rejects unsupported derived tables (#32)", async () => {
+    const b = getEnv();
+    await b.db.prepare("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL)").run();
+    await b.db
+      .prepare("CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id')")
+      .run();
+    await b.db
+      .prepare("CREATE TRIGGER docs_ai AFTER INSERT ON docs BEGIN INSERT INTO docs_fts(rowid, title, body) VALUES (new.id, new.title, new.body); END")
+      .run();
+    await b.db.prepare("INSERT INTO docs (id, title, body) VALUES (1, 'Denver Guide', 'Colorado startup resources')").run();
+
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+    const opts = { sources: ["files"], derivedTables: ["docs_fts"] };
+    const backed = await runBackup(b, directStep, "20261201T000000Z-fts1", tools, opts);
+    expect(backed.d1.derived).toBe(1);
+
+    // Intercept right before scratch cleanup to verify real MATCH queries work inside runDrill.
+    let drillMatchRows: { id: number; title: string }[] = [];
+    const inspectDrillStep: BackupStep = {
+      async do<T>(name: string, fn: () => Promise<T>): Promise<T> {
+        if (name === "empty the scratch copies") {
+          const res = await b.scratchDb
+            .prepare("SELECT d.id, d.title FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH 'colorado'")
+            .all<{ id: number; title: string }>();
+          drillMatchRows = [...(res.results ?? [])];
+        }
+        return fn();
+      },
+    };
+    const drill = await runDrill(b, inspectDrillStep, backed.run, tools, opts);
+    expect(drill.ok).toBe(true);
+    expect(drillMatchRows).toEqual([{ id: 1, title: "Denver Guide" }]);
+
+    await dropAll(b.db);
+    const restored = await runRestore(b, directStep, backed.run, ["d1"], tools, opts);
+    expect(restored.ok).toBe(true);
+    const restoredMatch = await b.db
+      .prepare("SELECT d.id, d.title FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH 'colorado'")
+      .all<{ id: number; title: string }>();
+    expect(restoredMatch.results).toEqual([{ id: 1, title: "Denver Guide" }]);
+
+    // Reject contentless FTS5, internal-content FTS5, and regular tables listed as derived.
+    await dropAll(b.db);
+    await b.db.prepare("CREATE VIRTUAL TABLE no_content_fts USING fts5(title, content='')").run();
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-fts2", tools, { sources: ["files"], derivedTables: ["no_content_fts"] }),
+    ).rejects.toThrow("unsupported-derived-table");
+
+    await dropAll(b.db);
+    await b.db.prepare("CREATE VIRTUAL TABLE internal_fts USING fts5(title)").run();
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-fts3", tools, { sources: ["files"], derivedTables: ["internal_fts"] }),
+    ).rejects.toThrow("unsupported-derived-table");
+
+    await dropAll(b.db);
+    await b.db.prepare("CREATE TABLE plain_table (id INTEGER PRIMARY KEY)").run();
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-fts4", tools, { sources: ["files"], derivedTables: ["plain_table"] }),
+    ).rejects.toThrow("unsupported-derived-table");
+  });
 });

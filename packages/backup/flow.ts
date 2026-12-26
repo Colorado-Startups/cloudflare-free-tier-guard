@@ -5,13 +5,19 @@
 // Zero node:* imports and zero cloudflare:workers imports.
 
 import {
+  commitStagedTables,
   createRest,
+  createStageTable,
   createTables,
   dropAll,
   dumpTable,
+  groupRestoreTables,
   quoteSqlIdentifier,
   readSchema,
+  rebuildDerivedTables,
   restoreRows,
+  restoreRowsToStage,
+  stageTableName,
   userTables,
   verifyBackupConsistency,
   type BackupD1DatabaseLike,
@@ -488,24 +494,73 @@ async function restoreDatabase(
   });
   const recorded = new Map(summary.tables.map((table) => [table.name, table]));
   const copied = tables.filter((plan) => !plan.derived);
+  const derived = tables.filter((plan) => plan.derived);
+  const groups = groupRestoreTables(copied);
+  const usedLower = new Set(tables.map((plan) => plan.name.toLowerCase()));
+  let stageCounter = 0;
 
-  for (const plan of copied) {
-    const pages = recorded.get(plan.name)?.pages ?? 0;
-    for (let page = 0; page < pages; page += 1) {
-      await step.do(`restore table ${plan.name} page ${page}`, async () => {
-        const object = await env.backupBucket.get(tablePageKey(summary.run, plan.name, page));
-        if (!object || !("text" in object)) {
-          throw new BackupError("rows-missing", `page ${page} of a copied table is missing`);
+  for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+    const group = groups[groupIndex]!;
+    if (!group.staged) {
+      for (const plan of group.tables) {
+        const pages = recorded.get(plan.name)?.pages ?? 0;
+        for (let page = 0; page < pages; page += 1) {
+          await step.do(`restore table ${plan.name} page ${page}`, async () => {
+            const object = await env.backupBucket.get(tablePageKey(summary.run, plan.name, page));
+            if (!object || !("text" in object)) {
+              throw new BackupError("rows-missing", `page ${page} of a copied table is missing`);
+            }
+            return restoreRows(db, plan as TablePlan, await object.text());
+          });
         }
-        return restoreRows(db, plan as TablePlan, await object.text());
-      });
+      }
+      continue;
     }
+
+    const stagedItems = group.tables.map((plan) => {
+      const stageName = stageTableName(stageCounter, usedLower);
+      stageCounter += 1;
+      usedLower.add(stageName.toLowerCase());
+      return { plan, stageName };
+    });
+
+    await step.do(`prepare staged tables ${groupIndex}`, async () => {
+      for (const item of stagedItems) {
+        await createStageTable(db, item.stageName, item.plan);
+      }
+      return true;
+    });
+
+    for (const item of stagedItems) {
+      const pages = recorded.get(item.plan.name)?.pages ?? 0;
+      for (let page = 0; page < pages; page += 1) {
+        await step.do(`stage table ${item.plan.name} page ${page}`, async () => {
+          const object = await env.backupBucket.get(tablePageKey(summary.run, item.plan.name, page));
+          if (!object || !("text" in object)) {
+            throw new BackupError("rows-missing", `page ${page} of a copied table is missing`);
+          }
+          return restoreRowsToStage(db, item.stageName, item.plan, await object.text());
+        });
+      }
+    }
+
+    await step.do(`commit staged tables ${groupIndex}`, async () => {
+      await commitStagedTables(db, stagedItems);
+      return true;
+    });
   }
 
   await step.do("restore indexes, triggers and views", async () => {
     await createRest(db, (await schemaOf(env, summary.run)).entries);
     return true;
   });
+
+  if (derived.length > 0) {
+    await step.do("rebuild and verify derived tables", async () => {
+      await rebuildDerivedTables(db, derived);
+      return true;
+    });
+  }
 
   const read: { name: string; rows: number; hash: string }[] = [];
   for (const plan of copied) {

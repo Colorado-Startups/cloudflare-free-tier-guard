@@ -67,6 +67,7 @@ export const BACKUP_ERROR_CODES = [
   "too-many-pages",
   "unknown-value",
   "unknown-virtual-table",
+  "unsupported-derived-table",
   "without-rowid",
   "write-cap",
 ] as const;
