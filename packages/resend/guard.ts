@@ -469,8 +469,9 @@ export async function syncResendContactGuarded(
           )
           .bind(nowIso, input.memberId, normalizedInput, heldClaimToken, heldClaimToken)
           .run();
-        if ((keep.meta?.changes ?? 0) === 0) {
-          await db
+        let keptMemberSlot = (keep.meta?.changes ?? 0) > 0;
+        if (!keptMemberSlot) {
+          const fallback = await db
             .prepare(
               `UPDATE community_members
                SET resend_slot_owner = NULL,
@@ -483,9 +484,12 @@ export async function syncResendContactGuarded(
             )
             .bind(heldClaimToken, heldClaimToken, nowIso, input.memberId, normalizedInput, heldClaimToken)
             .run();
+          keptMemberSlot = (fallback.meta?.changes ?? 0) > 0;
         }
-        // Member row now owns the reserved slot; remove any duplicate anonymous slot.
-        await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+        // Member row owns the reserved slot only if we updated it; remove any duplicate anonymous slot.
+        if (keptMemberSlot) {
+          await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+        }
         return "failed";
       }
       const rollback = await db
