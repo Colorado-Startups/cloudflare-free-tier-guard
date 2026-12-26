@@ -563,14 +563,17 @@ export async function syncResendContactGuarded(
            AND (resend_claim_token IS NULL OR resend_claim_token = ?)
            AND (
              resend_sync_status != 'synced'
-             OR resend_sync_status = 'suppressed'
+             OR (? = 0 AND EXISTS (
+               SELECT 1 FROM email_suppressions
+               WHERE email_sha256 = ?
+             ))
              OR EXISTS (
                SELECT 1 FROM member_preferences
                WHERE member_id = ? AND newsletter_opt_in = 0
              )
            )`,
       )
-      .bind(nextStatus, claimGuard, claimGuard, nowIso, input.memberId, normalizedInput, claimGuard, input.memberId)
+      .bind(nextStatus, claimGuard, claimGuard, nowIso, input.memberId, normalizedInput, claimGuard, input.allowVerifiedReoptIn ? 1 : 0, emailHash, input.memberId)
       .run();
     if ((update.meta?.changes ?? 0) === 0) {
       return "cap_deferred";
@@ -729,9 +732,9 @@ export async function syncSlotResendContactGuarded(
       if (unsub !== "ok" && unsub !== "skipped") {
         await db
           .prepare(
-            "UPDATE community_members SET resend_sync_status = 'error', updated_at = ? WHERE LOWER(TRIM(email)) = ? AND (resend_sync_status != 'synced' OR EXISTS (SELECT 1 FROM member_preferences WHERE member_id = community_members.id AND newsletter_opt_in = 0))",
+            "UPDATE community_members SET resend_sync_status = 'error', updated_at = ? WHERE LOWER(TRIM(email)) = ? AND (resend_sync_status != 'synced' OR EXISTS (SELECT 1 FROM email_suppressions WHERE email_sha256 = ?) OR EXISTS (SELECT 1 FROM member_preferences WHERE member_id = community_members.id AND newsletter_opt_in = 0))",
           )
-          .bind(nowIso, normalized)
+          .bind(nowIso, normalized, emailHash)
           .run();
       }
       return { status: "suppressed", outcome: null };
