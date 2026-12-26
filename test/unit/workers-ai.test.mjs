@@ -344,6 +344,31 @@ test("worstCaseNeurons conservatively bounds token-dense text, token-ID arrays, 
   assert.throws(() => worstCaseNeurons(embModel, { text: [] }), TypeError);
   assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_tokens: -5 }), TypeError);
   assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_tokens: "100" }), TypeError);
+  assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_output_tokens: -1 }), TypeError);
+  assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_output_tokens: "200" }), TypeError);
+  assert.throws(() => worstCaseNeurons(model, { input: "hi", instructions: 42 }), TypeError);
   assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain" }), TypeError);
   assert.throws(() => worstCaseNeurons("@cf/openai/whisper-large-v3-turbo", { prompt: "hi" }), TypeError);
+
+  // Responses API: instructions and max_output_tokens are both accounted for.
+  const ossModel = "@cf/openai/gpt-oss-20b";
+  const ossRate = neuronRateFor(ossModel);
+  const instructions = "System policy rule. ".repeat(200);
+  const withInstructions = worstCaseNeurons(ossModel, {
+    input: "hi",
+    instructions,
+    max_output_tokens: 20_000,
+  });
+  const expectedInstructionsTokens =
+    encoder.encode("hi").length + encoder.encode(instructions).length + 16 + ossRate.templateTokens;
+  assert.equal(withInstructions, neuronsForTokens(ossModel, expectedInstructionsTokens, 20_000));
+  assert.ok(
+    withInstructions > worstCaseNeurons(ossModel, { input: "hi", max_output_tokens: 20_000 }),
+    "instructions must increase worst-case reservation",
+  );
+  assert.ok(
+    worstCaseNeurons(ossModel, { input: "hi", max_output_tokens: 20_000 }) >
+      worstCaseNeurons(ossModel, { input: "hi" }),
+    "max_output_tokens above DEFAULT_OUTPUT_TOKENS must increase reservation",
+  );
 });

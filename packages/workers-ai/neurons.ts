@@ -290,8 +290,8 @@ function countTokenIdOrTextField(value: unknown, label: string): number {
   if (!Array.isArray(value) || value.length === 0) {
     throw new TypeError(`${label} must be a string or non-empty array of strings/token IDs`);
   }
-  if (typeof value[0] === "number") {
-    return countNonNegativeTokenIds(value, label);
+  if (typeof value[0] === "number" || Array.isArray(value[0])) {
+    return countTokenIdMatrix(value, label);
   }
   if (typeof value[0] === "string") {
     let tokens = 0;
@@ -301,17 +301,6 @@ function countTokenIdOrTextField(value: unknown, label: string): number {
         throw new TypeError(`${label}[${i}] must be a string`);
       }
       tokens += estimateUtf8Tokens(item) + SEQUENCE_OVERHEAD_TOKENS;
-    }
-    return tokens;
-  }
-  if (Array.isArray(value[0])) {
-    let tokens = 0;
-    for (let i = 0; i < value.length; i += 1) {
-      const inner = value[i];
-      if (!Array.isArray(inner)) {
-        throw new TypeError(`${label}[${i}] must be a token-ID array`);
-      }
-      tokens += countNonNegativeTokenIds(inner, `${label}[${i}]`);
     }
     return tokens;
   }
@@ -338,7 +327,7 @@ export function measureInputTokens(input: unknown): number {
     }
   }
 
-  for (const capKey of ["max_tokens", "max_completion_tokens"] as const) {
+  for (const capKey of ["max_tokens", "max_completion_tokens", "max_output_tokens"] as const) {
     const capVal = input[capKey];
     if (capVal !== undefined) {
       if (typeof capVal !== "number" || !Number.isSafeInteger(capVal) || capVal <= 0) {
@@ -418,11 +407,14 @@ export function measureInputTokens(input: unknown): number {
     tokens += estimateUtf8Tokens(input.prompt);
   }
 
-  if (input.system !== undefined) {
-    if (typeof input.system !== "string") {
-      throw new TypeError("Workers AI payload system must be a string");
+  for (const sysKey of ["system", "instructions"] as const) {
+    const val = input[sysKey];
+    if (val !== undefined) {
+      if (typeof val !== "string") {
+        throw new TypeError(`Workers AI payload ${sysKey} must be a string`);
+      }
+      tokens += estimateUtf8Tokens(val) + MESSAGE_OVERHEAD_TOKENS;
     }
-    tokens += estimateUtf8Tokens(input.system) + MESSAGE_OVERHEAD_TOKENS;
   }
 
   if (input.text !== undefined) {
@@ -466,8 +458,12 @@ export function measureInputTokens(input: unknown): number {
 
 export function outputCeilingOf(input: unknown): number | null {
   if (!input || typeof input !== "object") return null;
-  const record = input as { max_tokens?: unknown; max_completion_tokens?: unknown };
-  const set = [record.max_tokens, record.max_completion_tokens].filter(
+  const record = input as {
+    max_tokens?: unknown;
+    max_completion_tokens?: unknown;
+    max_output_tokens?: unknown;
+  };
+  const set = [record.max_tokens, record.max_completion_tokens, record.max_output_tokens].filter(
     (n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0,
   );
   return set.length > 0 ? Math.max(...set) : null;
