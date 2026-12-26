@@ -4,6 +4,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_SAFE_DAILY_NEURON_CAP,
+  IMAGE_MODEL_NEURON_RATES,
+  MODEL_NEURON_RATES,
+  SPEECH_MODEL_NEURON_RATES,
   WORKERS_AI_FREE_NEURONS,
   WORKERS_AI_MODELS,
   WORKERS_AI_REGISTRY,
@@ -14,12 +17,14 @@ import {
   getWorkersAiModel,
   isBlockingSafetyVerdict,
   isExcludedWorkersAiModelId,
+  isRefusedUnbilledError,
   isWorkersAiQuotaError,
   measureInputTokens,
   neuronRateFor,
   neuronsForTokens,
   parseLlamaGuardVerdict,
   parseSafeCap,
+  responseUsageNeurons,
   tapSseUsage,
   usageNeurons,
   utcDayPeriod,
@@ -377,8 +382,11 @@ test("worstCaseNeurons conservatively bounds token-dense text, token-ID arrays, 
   assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_output_tokens: -1 }), TypeError);
   assert.throws(() => worstCaseNeurons(model, { prompt: "hi", max_output_tokens: "200" }), TypeError);
   assert.throws(() => worstCaseNeurons(model, { input: "hi", instructions: 42 }), TypeError);
-  assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain" }), TypeError);
+  assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain", image: "AAAA" }), TypeError);
+  assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain", input_image_0: "AAAA" }), TypeError);
+  assert.throws(() => worstCaseNeurons("@cf/black-forest-labs/flux-2-klein-4b", { prompt: "mountain", width: 4096 }), TypeError);
   assert.throws(() => worstCaseNeurons("@cf/openai/whisper-large-v3-turbo", { prompt: "hi" }), TypeError);
+  assert.throws(() => worstCaseNeurons("@cf/openai/whisper-large-v3-turbo", { audio: "not-valid-b64!" }), TypeError);
 
   // Responses API: instructions and max_output_tokens are both accounted for.
   const ossModel = "@cf/openai/gpt-oss-20b";
@@ -401,4 +409,55 @@ test("worstCaseNeurons conservatively bounds token-dense text, token-ID arrays, 
       worstCaseNeurons(ossModel, { input: "hi" }),
     "max_output_tokens above DEFAULT_OUTPUT_TOKENS must increase reservation",
   );
+});
+
+test("MODEL_NEURON_RATES matches Cloudflare docs for embeddinggemma-2 and all catalog text/multimodal/embedding models (#14)", () => {
+  assert.equal(neuronRateFor("@cf/google/embeddinggemma-2").inputPerMillion, 154);
+  assert.equal(usageNeurons("@cf/google/embeddinggemma-2", { prompt_tokens: 6_000 }), 1);
+
+  for (const model of WORKERS_AI_MODELS) {
+    if (model.task === "text" || model.task === "multimodal" || model.task === "embedding") {
+      assert.equal(
+        Object.hasOwn(MODEL_NEURON_RATES, model.id),
+        true,
+        `Missing explicit MODEL_NEURON_RATES entry for ${model.id}`,
+      );
+    } else if (model.task === "image") {
+      assert.equal(Object.hasOwn(IMAGE_MODEL_NEURON_RATES, model.id), true);
+    } else if (model.task === "speech") {
+      assert.equal(Object.hasOwn(SPEECH_MODEL_NEURON_RATES, model.id), true);
+    }
+  }
+});
+
+test("image and speech models meter in megapixels and audio duration/bytes (#13)", () => {
+  const flux = "@cf/black-forest-labs/flux-2-klein-4b";
+  assert.equal(worstCaseNeurons(flux, { prompt: "mountain", width: 512, height: 512 }), 105);
+  assert.equal(worstCaseNeurons(flux, { prompt: "mountain", width: 1024, height: 1024 }), 110);
+  assert.equal(worstCaseNeurons(flux, { prompt: "mountain" }), 110);
+
+  const whisper = "@cf/openai/whisper-large-v3-turbo";
+  const oneMinBytes = new Uint8Array(60_000);
+  assert.equal(worstCaseNeurons(whisper, { audio: oneMinBytes }), 47);
+  assert.equal(responseUsageNeurons(whisper, { text: "hi", transcription_info: { duration: 30 } }), 24);
+  assert.equal(responseUsageNeurons(whisper, { text: "hi", duration: 60 }), 47);
+  assert.equal(responseUsageNeurons(whisper, { text: "hi" }), null);
+});
+
+test("isRefusedUnbilledError recognizes 5016, 3042, and 3006 while keeping holds for 5xx/timeout/abort (#15)", () => {
+  assert.equal(isRefusedUnbilledError(new Error("5016: Model agreement required")), true);
+  assert.equal(isRefusedUnbilledError(new Error("3042: Invalid model identifier")), true);
+  assert.equal(isRefusedUnbilledError(new Error("3006: Payload too large")), true);
+  assert.equal(isRefusedUnbilledError({ code: 5016, message: "agreement required" }), true);
+  assert.equal(isRefusedUnbilledError({ errors: [{ code: 3042 }] }), true);
+  assert.equal(isRefusedUnbilledError({ code: 3006 }), true);
+
+  assert.equal(isRefusedUnbilledError({ status: 500, code: 5016, message: "internal" }), false);
+  assert.equal(isRefusedUnbilledError({ code: 5016, message: "503 unavailable" }), false);
+  assert.equal(isRefusedUnbilledError({ errors: [{ code: 3007 }, { code: 3006 }] }), false);
+  assert.equal(isRefusedUnbilledError({ errors: [{ code: 3008 }] }), false);
+  assert.equal(isRefusedUnbilledError({ code: 502 }), false);
+  assert.equal(isRefusedUnbilledError(new Error("503 service unavailable")), false);
+  assert.equal(isRefusedUnbilledError(Object.assign(new Error("timed out"), { name: "TimeoutError" })), false);
+  assert.equal(isRefusedUnbilledError(Object.assign(new Error("aborted"), { name: "AbortError" })), false);
 });

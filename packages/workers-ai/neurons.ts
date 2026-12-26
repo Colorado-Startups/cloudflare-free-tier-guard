@@ -17,6 +17,20 @@ export interface ModelNeuronRate {
   readonly templateTokens: number;
 }
 
+export interface ImageModelNeuronRate {
+  readonly neuronsPerMegapixel: number;
+  readonly minMegapixels: number;
+  readonly defaultWidth: number;
+  readonly defaultHeight: number;
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+}
+
+export interface SpeechModelNeuronRate {
+  readonly neuronsPerMinute: number;
+  readonly conservativeBytesPerMinute: number;
+}
+
 /**
  * Rates per 1M tokens from Cloudflare Workers AI pricing docs.
  * Models without an entry fall back to UNLISTED_MODEL_RATE so holds never under-reserve.
@@ -47,10 +61,51 @@ export const MODEL_NEURON_RATES: Readonly<Record<string, ModelNeuronRate>> = Obj
     outputPerMillion: 18_252,
     templateTokens: 64,
   }),
+  "@cf/google/gemma-4-26b-a4b-it": Object.freeze({
+    inputPerMillion: 9_091,
+    outputPerMillion: 27_273,
+    templateTokens: 64,
+  }),
+  "@cf/meta/llama-4-scout-17b-16e-instruct": Object.freeze({
+    inputPerMillion: 24_545,
+    outputPerMillion: 77_273,
+    templateTokens: 64,
+  }),
+  "@cf/mistralai/mistral-small-3.1-24b-instruct": Object.freeze({
+    inputPerMillion: 31_876,
+    outputPerMillion: 50_488,
+    templateTokens: 64,
+  }),
   "@cf/google/embeddinggemma-2": Object.freeze({
-    inputPerMillion: 1_075,
+    inputPerMillion: 154,
     outputPerMillion: 0,
     templateTokens: 0,
+  }),
+});
+
+/**
+ * Per-megapixel billing rates from Cloudflare Workers AI pricing docs.
+ */
+export const IMAGE_MODEL_NEURON_RATES: Readonly<Record<string, ImageModelNeuronRate>> = Object.freeze({
+  "@cf/black-forest-labs/flux-2-klein-4b": Object.freeze({
+    neuronsPerMegapixel: 104.2,
+    minMegapixels: 1,
+    defaultWidth: 1_024,
+    defaultHeight: 1_024,
+    maxWidth: 1_920,
+    maxHeight: 1_920,
+  }),
+});
+
+/**
+ * Per-audio-minute billing rates from Cloudflare Workers AI pricing docs.
+ * Pre-flight holds divide byte length by conservativeBytesPerMinute (8 kbps = 60,000 bytes/min)
+ * so worst-case reservations stay safe even for heavily compressed voice audio.
+ */
+export const SPEECH_MODEL_NEURON_RATES: Readonly<Record<string, SpeechModelNeuronRate>> = Object.freeze({
+  "@cf/openai/whisper-large-v3-turbo": Object.freeze({
+    neuronsPerMinute: 46.63,
+    conservativeBytesPerMinute: 60_000,
   }),
 });
 
@@ -485,7 +540,158 @@ export function outputCeilingOf(input: unknown): number | null {
   return set.length > 0 ? Math.max(...set) : null;
 }
 
+const BASE64_STRICT_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+const IMAGE_DISALLOWED_KEYS = new Set([
+  "image",
+  "images",
+  "input_image",
+  "image_b64",
+  "image_url",
+  "mask",
+  "audio",
+  "video",
+  "file",
+  "files",
+  "blob",
+  "multipart",
+]);
+
+const SPEECH_DISALLOWED_KEYS = new Set([
+  "image",
+  "images",
+  "input_image",
+  "image_b64",
+  "image_url",
+  "mask",
+  "multipart",
+  "video",
+  "file",
+  "files",
+  "blob",
+]);
+
+export function imageNeuronsForDimensions(
+  model: string,
+  width?: number,
+  height?: number,
+): number {
+  if (!Object.hasOwn(IMAGE_MODEL_NEURON_RATES, model)) {
+    throw new TypeError(`Workers AI image model has no Neuron rate: ${model}`);
+  }
+  const rate = IMAGE_MODEL_NEURON_RATES[model]!;
+  const w = width === undefined ? rate.defaultWidth : width;
+  const h = height === undefined ? rate.defaultHeight : height;
+  if (typeof w !== "number" || !Number.isSafeInteger(w) || w <= 0 || w > rate.maxWidth) {
+    throw new TypeError(`Workers AI image width must be a positive integer <= ${rate.maxWidth}`);
+  }
+  if (typeof h !== "number" || !Number.isSafeInteger(h) || h <= 0 || h > rate.maxHeight) {
+    throw new TypeError(`Workers AI image height must be a positive integer <= ${rate.maxHeight}`);
+  }
+  const megapixels = Math.max(rate.minMegapixels, (w * h) / 1_000_000);
+  return Math.max(1, Math.ceil(megapixels * rate.neuronsPerMegapixel));
+}
+
+export function speechNeuronsForBytes(model: string, byteLength: number): number {
+  if (!Object.hasOwn(SPEECH_MODEL_NEURON_RATES, model)) {
+    throw new TypeError(`Workers AI speech model has no Neuron rate: ${model}`);
+  }
+  if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength <= 0) {
+    throw new TypeError("Workers AI audio byteLength must be a positive safe integer");
+  }
+  const rate = SPEECH_MODEL_NEURON_RATES[model]!;
+  return Math.max(1, Math.ceil((byteLength / rate.conservativeBytesPerMinute) * rate.neuronsPerMinute));
+}
+
+export function speechNeuronsForDurationSeconds(model: string, durationSeconds: number): number {
+  if (!Object.hasOwn(SPEECH_MODEL_NEURON_RATES, model)) {
+    throw new TypeError(`Workers AI speech model has no Neuron rate: ${model}`);
+  }
+  if (typeof durationSeconds !== "number" || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    throw new TypeError("Workers AI audio durationSeconds must be a finite positive number");
+  }
+  const rate = SPEECH_MODEL_NEURON_RATES[model]!;
+  return Math.max(1, Math.ceil((durationSeconds / 60) * rate.neuronsPerMinute));
+}
+
+function measureAudioBytes(audio: unknown): number {
+  if (typeof audio === "string") {
+    const clean = audio.trim();
+    if (clean.length === 0 || clean.length % 4 !== 0 || !BASE64_STRICT_RE.test(clean)) {
+      throw new TypeError("Workers AI audio string must be a valid non-empty base64 string");
+    }
+    const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+    const decodedBytes = Math.floor((clean.length * 3) / 4) - padding;
+    if (!Number.isSafeInteger(decodedBytes) || decodedBytes <= 0) {
+      throw new TypeError("Workers AI audio base64 payload must decode to at least 1 byte");
+    }
+    return decodedBytes;
+  }
+  if (audio instanceof Uint8Array) {
+    if (audio.byteLength <= 0) throw new TypeError("Workers AI audio Uint8Array must be non-empty");
+    return audio.byteLength;
+  }
+  if (audio instanceof ArrayBuffer) {
+    if (audio.byteLength <= 0) throw new TypeError("Workers AI audio ArrayBuffer must be non-empty");
+    return audio.byteLength;
+  }
+  if (Array.isArray(audio)) {
+    if (audio.length <= 0) throw new TypeError("Workers AI audio byte array must be non-empty");
+    for (let i = 0; i < audio.length; i += 1) {
+      const byte = audio[i];
+      if (typeof byte !== "number" || !Number.isInteger(byte) || byte < 0 || byte > 255) {
+        throw new TypeError(`Workers AI audio[${i}] must be an integer byte (0..255)`);
+      }
+    }
+    return audio.length;
+  }
+  throw new TypeError("Workers AI audio payload cannot be safely bounded");
+}
+
+function worstCaseImageNeurons(model: string, input: unknown): number {
+  if (!isPlainObject(input)) {
+    throw new TypeError("Workers AI image payload must be a plain object");
+  }
+  for (const key of Object.keys(input)) {
+    const val = input[key];
+    if (val === undefined) continue;
+    if (IMAGE_DISALLOWED_KEYS.has(key) || /^input_image_\d+$/.test(key)) {
+      throw new TypeError(`Workers AI image payload field "${key}" cannot be safely bounded`);
+    }
+    assertNoBinaryOrStream(val, key);
+  }
+  if (typeof input.prompt !== "string" || !input.prompt.trim()) {
+    throw new TypeError("Workers AI image payload prompt must be a non-empty string");
+  }
+  const width = input.width === undefined ? undefined : (input.width as number);
+  const height = input.height === undefined ? undefined : (input.height as number);
+  return imageNeuronsForDimensions(model, width, height);
+}
+
+function worstCaseSpeechNeurons(model: string, input: unknown): number {
+  if (!isPlainObject(input)) {
+    throw new TypeError("Workers AI speech payload must be a plain object");
+  }
+  for (const key of Object.keys(input)) {
+    const val = input[key];
+    if (val === undefined) continue;
+    if (SPEECH_DISALLOWED_KEYS.has(key)) {
+      throw new TypeError(`Workers AI speech payload field "${key}" cannot be safely bounded`);
+    }
+    if (key !== "audio") {
+      assertNoBinaryOrStream(val, key);
+    }
+  }
+  return speechNeuronsForBytes(model, measureAudioBytes(input.audio));
+}
+
 export function worstCaseNeurons(model: string, input: unknown): number {
+  if (Object.hasOwn(IMAGE_MODEL_NEURON_RATES, model)) {
+    return worstCaseImageNeurons(model, input);
+  }
+  if (Object.hasOwn(SPEECH_MODEL_NEURON_RATES, model)) {
+    return worstCaseSpeechNeurons(model, input);
+  }
   const entry = getWorkersAiModel(model);
   if (entry && (entry.task === "image" || entry.task === "speech")) {
     throw new TypeError("Workers AI non-token model cost cannot be safely bounded");
@@ -494,6 +700,27 @@ export function worstCaseNeurons(model: string, input: unknown): number {
   const inputTokens = measureInputTokens(input) + rate.templateTokens;
   const outputTokens = rate.outputPerMillion === 0 ? 0 : (outputCeilingOf(input) ?? DEFAULT_OUTPUT_TOKENS);
   return Math.max(1, neuronsForTokens(model, inputTokens, outputTokens));
+}
+
+export function responseUsageNeurons(model: string, result: unknown): number | null {
+  if (!result || typeof result !== "object") return null;
+  const record = result as {
+    usage?: unknown;
+    transcription_info?: { duration?: unknown } | null;
+    duration?: unknown;
+  };
+  const fromUsage = usageNeurons(model, record.usage ?? null);
+  if (fromUsage !== null) return fromUsage;
+  if (Object.hasOwn(SPEECH_MODEL_NEURON_RATES, model)) {
+    const infoDuration = record.transcription_info?.duration;
+    if (typeof infoDuration === "number" && Number.isFinite(infoDuration) && infoDuration > 0) {
+      return speechNeuronsForDurationSeconds(model, infoDuration);
+    }
+    if (typeof record.duration === "number" && Number.isFinite(record.duration) && record.duration > 0) {
+      return speechNeuronsForDurationSeconds(model, record.duration);
+    }
+  }
+  return null;
 }
 
 export function usageNeurons(model: string, usage: unknown): number | null {

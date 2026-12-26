@@ -687,9 +687,12 @@ export function createWorkersAiClient(
       timeoutPromise.catch(() => {});
       abortPromise.catch(() => {});
 
-      const runPromise = Promise.resolve().then(() =>
-        effectiveAi.run(modelEntry.id, payload, { signal: controller.signal }),
-      );
+      const runPromise = Promise.resolve().then(() => {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason ?? new Error("Workers AI request aborted");
+        }
+        return effectiveAi.run(modelEntry.id, payload, { signal: controller.signal });
+      });
       runPromise.catch(() => {});
 
       const raw = await Promise.race([runPromise, timeoutPromise, abortPromise]);
