@@ -431,13 +431,13 @@ function columnIndexMap(plan: TablePlan): Map<string, number> {
   return new Map(plan.columns.map((column, index) => [column.toLowerCase(), index + 1]));
 }
 
-async function readTablePageRows(
+async function forEachTablePageRow(
   backup: BackupR2BucketLike,
   run: string,
   plan: TablePlan,
   record: TableRecord,
-): Promise<unknown[][]> {
-  const rows: unknown[][] = [];
+  visit: (row: unknown[]) => void,
+): Promise<void> {
   for (let page = 0; page < record.pages; page += 1) {
     const object = await backup.get(tablePageKey(run, plan.name, page));
     if (!object || !("text" in object)) {
@@ -450,10 +450,9 @@ async function readTablePageRows(
       if (!Array.isArray(parsed) || parsed.length !== plan.columns.length + 1) {
         throw new BackupError("bad-row", "a copied row has the wrong number of values");
       }
-      rows.push(parsed);
+      visit(parsed);
     }
   }
-  return rows;
 }
 
 /**
@@ -475,21 +474,7 @@ export async function verifyBackupConsistency(
 
   const plansByLower = new Map(schema.tables.map((plan) => [plan.name.toLowerCase(), plan]));
   const recordsByLower = new Map(records.map((record) => [record.name.toLowerCase(), record]));
-  const rowsCache = new Map<string, unknown[][]>();
   const parentKeyCache = new Map<string, Set<string>>();
-
-  const loadRows = async (lowerName: string): Promise<unknown[][]> => {
-    const cached = rowsCache.get(lowerName);
-    if (cached) return cached;
-    const plan = plansByLower.get(lowerName);
-    const record = recordsByLower.get(lowerName);
-    if (!plan || plan.derived || !record) {
-      throw new BackupError("inconsistent-snapshot", "referenced table is missing from backup snapshot");
-    }
-    const loaded = await readTablePageRows(backup, run, plan, record);
-    rowsCache.set(lowerName, loaded);
-    return loaded;
-  };
 
   for (const plan of schema.tables) {
     if (plan.derived) continue;
@@ -503,29 +488,17 @@ export async function verifyBackupConsistency(
     if (pkCols.length === 0 && fks.length === 0) continue;
 
     const colIdx = columnIndexMap(plan);
-    const rows = await loadRows(lowerName);
-
-    if (pkCols.length > 0) {
-      const pkIndexes = pkCols.map((col) => colIdx.get(col.toLowerCase()));
-      if (pkIndexes.some((idx) => idx === undefined)) {
-        throw new BackupError("inconsistent-snapshot", "primary key column missing from table plan");
-      }
-      const seen = new Set<string>();
-      for (const row of rows) {
-        const tuple = pkIndexes.map((idx) => row[idx!]);
-        if (tuple.some((value) => value === null)) continue;
-        const key = JSON.stringify(tuple);
-        if (seen.has(key)) {
-          throw new BackupError("inconsistent-snapshot", "duplicate primary key detected in backup snapshot");
-        }
-        seen.add(key);
-      }
+    const pkIndexes = pkCols.map((col) => colIdx.get(col.toLowerCase()));
+    if (pkIndexes.some((idx) => idx === undefined)) {
+      throw new BackupError("inconsistent-snapshot", "primary key column missing from table plan");
     }
 
+    const fkChecks: { childIndexes: number[]; parentKeys: Set<string> }[] = [];
     for (const fk of fks) {
       const parentLower = fk.table.toLowerCase();
       const parentPlan = plansByLower.get(parentLower);
-      if (!parentPlan || parentPlan.derived || !recordsByLower.has(parentLower)) {
+      const parentRecord = recordsByLower.get(parentLower);
+      if (!parentPlan || parentPlan.derived || !parentRecord) {
         throw new BackupError("inconsistent-snapshot", "foreign key parent table missing from backup snapshot");
       }
       if (fk.from.length === 0 || fk.from.length !== fk.to.length || fk.to.some((col) => col === "")) {
@@ -540,21 +513,36 @@ export async function verifyBackupConsistency(
       const cacheKey = `${parentLower}\0${fk.to.map((col) => col.toLowerCase()).join("\0")}`;
       let parentKeys = parentKeyCache.get(cacheKey);
       if (!parentKeys) {
-        const parentRows = await loadRows(parentLower);
-        parentKeys = new Set<string>();
-        for (const prow of parentRows) {
-          parentKeys.add(JSON.stringify(parentIndexes.map((idx) => prow[idx!])));
-        }
+        const keys = new Set<string>();
+        await forEachTablePageRow(backup, run, parentPlan, parentRecord, (prow) => {
+          keys.add(JSON.stringify(parentIndexes.map((idx) => prow[idx!])));
+        });
+        parentKeys = keys;
         parentKeyCache.set(cacheKey, parentKeys);
       }
-      for (const row of rows) {
-        const tuple = childIndexes.map((idx) => row[idx!]);
+      fkChecks.push({ childIndexes: childIndexes as number[], parentKeys });
+    }
+
+    const seenPk = pkCols.length > 0 ? new Set<string>() : null;
+    await forEachTablePageRow(backup, run, plan, record, (row) => {
+      if (seenPk !== null) {
+        const tuple = pkIndexes.map((idx) => row[idx!]);
+        if (!tuple.some((value) => value === null)) {
+          const key = JSON.stringify(tuple);
+          if (seenPk.has(key)) {
+            throw new BackupError("inconsistent-snapshot", "duplicate primary key detected in backup snapshot");
+          }
+          seenPk.add(key);
+        }
+      }
+      for (const check of fkChecks) {
+        const tuple = check.childIndexes.map((idx) => row[idx]);
         // SQLite MATCH SIMPLE: NULL in any FK column skips the constraint check.
         if (tuple.some((value) => value === null)) continue;
-        if (!parentKeys.has(JSON.stringify(tuple))) {
+        if (!check.parentKeys.has(JSON.stringify(tuple))) {
           throw new BackupError("inconsistent-snapshot", "foreign key reference missing in backup snapshot");
         }
       }
-    }
+    });
   }
 }

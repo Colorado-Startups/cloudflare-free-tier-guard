@@ -158,6 +158,7 @@ test("backupConfigProblems validates isolation, routes, crons, workflow name, an
 
 test("copyPage charges serialized manifest UTF-8 bytes against storage budget (#27)", async () => {
   const objBytes = new TextEncoder().encode("hi");
+  let puts = 0;
   const makeBucket = (objects) => ({
     async list() {
       return { objects, truncated: false };
@@ -179,6 +180,7 @@ test("copyPage charges serialized manifest UTF-8 bytes against storage budget (#
       };
     },
     async put(key, value) {
+      puts += 1;
       const size = typeof value === "string" ? utf8ByteLength(value) : objBytes.byteLength;
       return { key, size, etag: "etag1" };
     },
@@ -188,7 +190,8 @@ test("copyPage charges serialized manifest UTF-8 bytes against storage budget (#
   const source = makeBucket([{ key: "a.txt", size: objBytes.byteLength, etag: "etag1" }]);
   const backup = makeBucket([]);
 
-  // Object bytes (2) fit within budget (10), but manifest JSONL line exceeds remaining 8 bytes.
+  // Object bytes (2) fit within budget (10), but manifest JSONL line exceeds remaining 8 bytes:
+  // must fail closed BEFORE uploading any blobs so retries cannot overshoot.
   await assert.rejects(
     () =>
       copyPage(source, backup, "files", "20261201T000000Z-m1", 0, undefined, digestBody, {
@@ -197,6 +200,7 @@ test("copyPage charges serialized manifest UTF-8 bytes against storage budget (#
       }),
     (err) => err instanceof BackupError && err.code === "storage-cap",
   );
+  assert.equal(puts, 0);
 
   // Generous budget succeeds and reports exact manifestBytes.
   const ok = await copyPage(source, backup, "files", "20261201T000000Z-m1", 0, undefined, digestBody, {

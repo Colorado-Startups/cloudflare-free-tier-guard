@@ -215,10 +215,20 @@ export async function copyPage(
 
   const fresh = seen.filter((entry) => entry.held === null);
   const freshBytes = fresh.reduce((sum, entry) => sum + entry.object.size, 0);
-  if (freshBytes > budget.bytes) {
+  const estManifestBytes = utf8ByteLength(
+    linesText(
+      seen.map(({ object }) => ({
+        k: object.key,
+        e: object.etag,
+        n: object.size,
+        s: "0".repeat(64),
+      })),
+    ),
+  );
+  if (freshBytes + estManifestBytes > budget.bytes) {
     throw new BackupError(
       "storage-cap",
-      `${fresh.length} new objects (${freshBytes} bytes) would pass the free-tier storage cap`,
+      `${fresh.length} new objects (${freshBytes} bytes) plus manifest (${estManifestBytes} bytes) would pass the free-tier storage cap`,
     );
   }
   if (fresh.length + 1 > budget.writes) {
