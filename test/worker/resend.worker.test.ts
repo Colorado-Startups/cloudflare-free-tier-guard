@@ -187,4 +187,70 @@ describe("resend guard in workerd D1", () => {
     expect(counts).toEqual({ synced: 1, unsubscribed: 1, deferred: 0, failed: 0 });
     expect(calls.length).toBe(2);
   });
+
+  it("blocks suppressed member status without an email_suppressions row unless allowVerifiedReoptIn", async () => {
+    const db = dbHandle();
+    await seedMember("m-sup", "sup@example.org", 1, "suppressed", 1);
+    let called = false;
+    const fetchImpl: typeof fetch = async () => {
+      called = true;
+      return new Response(JSON.stringify({ id: "ct_bad" }), { status: 201 });
+    };
+
+    const status = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-sup", email: "sup@example.org", optedIn: true },
+      { now: new Date("2026-12-02T00:00:00.000Z"), fetchImpl },
+    );
+    expect(status).toBe("suppressed");
+    expect(called).toBe(false);
+  });
+
+  it("reconcilePendingResendPreferences respects email_suppressions and does not count suppressed as failed", async () => {
+    const db = dbHandle();
+    await seedMember("m-sup-rec", "suprec@example.org", 1, "error", 1);
+    await recordEmailSuppression(db, "suprec@example.org", "user_unsubscribed");
+    let called = false;
+    const fetchImpl: typeof fetch = async () => {
+      called = true;
+      return new Response(JSON.stringify({ id: "ct_bad" }), { status: 201 });
+    };
+
+    const counts = await reconcilePendingResendPreferences(db, TEST_ENV, {
+      now: new Date("2026-12-02T00:00:00.000Z"),
+      fetchImpl,
+    });
+    expect(counts).toEqual({ synced: 0, unsubscribed: 1, deferred: 0, failed: 0 });
+    expect(called).toBe(false);
+  });
+
+  it("compensating unsubscribe updates status even when a concurrent opt-out flips preference", async () => {
+    const db = dbHandle();
+    await seedMember("m-optout", "flip@example.org", 1, "pending", 0);
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      if (init?.method === "POST") {
+        await db
+          .prepare("UPDATE member_preferences SET newsletter_opt_in = 0 WHERE member_id = 'm-optout'")
+          .run();
+        await db
+          .prepare("UPDATE community_members SET resend_sync_status = 'synced' WHERE id = 'm-optout'")
+          .run();
+        return new Response(JSON.stringify({ id: "ct_flip" }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ id: "ct_flip" }), { status: 200 });
+    };
+
+    const status = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-optout", email: "flip@example.org", optedIn: true },
+      { now: new Date("2026-12-02T00:00:00.000Z"), fetchImpl },
+    );
+    expect(status).toBe("suppressed");
+    const row = await db
+      .prepare("SELECT resend_sync_status FROM community_members WHERE id = 'm-optout'")
+      .first<{ resend_sync_status: string }>();
+    expect(row?.resend_sync_status).toBe("suppressed");
+  });
 });

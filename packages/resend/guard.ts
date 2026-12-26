@@ -167,8 +167,8 @@ export async function syncResendContactGuarded(
       .first<{ hit: number }>();
     if (suppressed) {
       await db
-        .prepare("UPDATE community_members SET resend_sync_status = 'suppressed', updated_at = ? WHERE id = ?")
-        .bind(nowIso, input.memberId)
+        .prepare("UPDATE community_members SET resend_sync_status = 'suppressed', updated_at = ? WHERE id = ? AND LOWER(TRIM(email)) = ?")
+        .bind(nowIso, input.memberId, normalizedInput)
         .run();
       return "suppressed";
     }
@@ -378,6 +378,8 @@ export async function syncResendContactGuarded(
       heldClaimToken = claimToken;
       ownsNewSlot = false;
     }
+  } else if (!input.allowVerifiedReoptIn && previousStatus === "suppressed") {
+    return "suppressed";
   } else if (input.allowVerifiedReoptIn && previousStatus === "suppressed") {
     const claim = await db
       .prepare(
@@ -559,9 +561,16 @@ export async function syncResendContactGuarded(
          WHERE id = ?
            AND LOWER(TRIM(email)) = ?
            AND (resend_claim_token IS NULL OR resend_claim_token = ?)
-           AND resend_sync_status != 'synced'`,
+           AND (
+             resend_sync_status != 'synced'
+             OR resend_sync_status = 'suppressed'
+             OR EXISTS (
+               SELECT 1 FROM member_preferences
+               WHERE member_id = ? AND newsletter_opt_in = 0
+             )
+           )`,
       )
-      .bind(nextStatus, claimGuard, claimGuard, nowIso, input.memberId, normalizedInput, claimGuard)
+      .bind(nextStatus, claimGuard, claimGuard, nowIso, input.memberId, normalizedInput, claimGuard, input.memberId)
       .run();
     if ((update.meta?.changes ?? 0) === 0) {
       return "cap_deferred";
@@ -720,7 +729,7 @@ export async function syncSlotResendContactGuarded(
       if (unsub !== "ok" && unsub !== "skipped") {
         await db
           .prepare(
-            "UPDATE community_members SET resend_sync_status = 'error', updated_at = ? WHERE LOWER(TRIM(email)) = ? AND resend_sync_status != 'synced'",
+            "UPDATE community_members SET resend_sync_status = 'error', updated_at = ? WHERE LOWER(TRIM(email)) = ? AND (resend_sync_status != 'synced' OR EXISTS (SELECT 1 FROM member_preferences WHERE member_id = community_members.id AND newsletter_opt_in = 0))",
           )
           .bind(nowIso, normalized)
           .run();
@@ -993,11 +1002,12 @@ export async function reconcilePendingResendPreferences(
       const status = await syncResendContactGuarded(
         db,
         env,
-        { memberId: row.id, email: row.email, optedIn: true, allowVerifiedReoptIn: true },
+        { memberId: row.id, email: row.email, optedIn: true },
         opts,
       );
       if (status === "synced") counts.synced += 1;
       else if (status === "cap_deferred") counts.deferred += 1;
+      else if (status === "suppressed") counts.unsubscribed += 1;
       else counts.failed += 1;
     }
   }
