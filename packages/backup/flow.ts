@@ -9,14 +9,17 @@ import {
   createRest,
   createStageTable,
   createTables,
+  diffSequences,
   dropAll,
   dumpTable,
   groupRestoreTables,
   quoteSqlIdentifier,
   readSchema,
+  readSequences,
   rebuildDerivedTables,
   restoreRows,
   restoreRowsToStage,
+  restoreSequences,
   stageTableName,
   userTables,
   verifyBackupConsistency,
@@ -253,6 +256,12 @@ export async function runBackup(
   used += schemaStep.bytes;
   writes += 1;
   const schema = schemaStep.schema.tables;
+  const sequences = await step.do("read database sequences", () =>
+    readSequences(env.db, {
+      markerTable: policy.markerTable,
+      allowedTables: schema.filter((table) => !table.derived).map((table) => table.name),
+    }),
+  );
 
   const tables: TableRecord[] = [];
   for (const plan of schema.filter((table) => !table.derived)) {
@@ -286,11 +295,19 @@ export async function runBackup(
   }
 
   await step.do("verify database consistency", async () => {
-    await verifyBackupConsistency(env.db, env.backupBucket, run, schemaStep.schema, tables, {
-      derivedTables: policy.derivedTables,
-      markerTable: policy.markerTable,
-      pageSize: policy.pageSize,
-    });
+    await verifyBackupConsistency(
+      env.db,
+      env.backupBucket,
+      run,
+      schemaStep.schema,
+      tables,
+      {
+        derivedTables: policy.derivedTables,
+        markerTable: policy.markerTable,
+        pageSize: policy.pageSize,
+      },
+      sequences,
+    );
     return true;
   });
 
@@ -309,6 +326,7 @@ export async function runBackup(
       ]),
     ),
     tables,
+    sequences,
   };
   const summaryBudget = { bytes: policy.storageCapBytes - used, writes: policy.maxWritesPerRun - writes };
   const summaryBytes = await step.do("write the summary", async () => {
@@ -428,6 +446,7 @@ export interface RestoreOutput {
     readonly expectedRows: number;
     readonly restoredRows: number;
     readonly mismatched: string[];
+    readonly mismatchedSequences: string[];
     readonly derived: number;
     readonly expectedHash: string;
     readonly restoredHash: string;
@@ -550,6 +569,14 @@ async function restoreDatabase(
     });
   }
 
+  const expectedSequences = summary.sequences;
+  if (expectedSequences && expectedSequences.length > 0) {
+    await step.do("restore database sequences", async () => {
+      await restoreSequences(db, expectedSequences);
+      return expectedSequences.length;
+    });
+  }
+
   await step.do("restore indexes, triggers and views", async () => {
     await createRest(db, (await schemaOf(env, summary.run)).entries);
     return true;
@@ -576,11 +603,24 @@ async function restoreDatabase(
     })
     .map((plan) => plan.name);
 
+  const restoredSequences =
+    expectedSequences !== undefined
+      ? await step.do("read back database sequences", () =>
+          readSequences(db, {
+            markerTable: policy.markerTable,
+            allowedTables: copied.map((plan) => plan.name),
+          }),
+        )
+      : [];
+  const mismatchedSequences =
+    expectedSequences !== undefined ? diffSequences(expectedSequences, restoredSequences) : [];
+
   return {
     tables: read.length,
     expectedRows: summary.tables.reduce((sum, table) => sum + table.rows, 0),
     restoredRows: read.reduce((sum, table) => sum + table.rows, 0),
     mismatched,
+    mismatchedSequences,
     derived: tables.length - copied.length,
     expectedHash: await rollUp(summary.tables.map((table) => table.hash)),
     restoredHash: await rollUp(read.map((table) => table.hash)),
@@ -612,7 +652,10 @@ async function restoreInto(
   });
   const d1Ok =
     d1 === null ||
-    (d1.mismatched.length === 0 && d1.tables === summary.tables.length && d1.expectedHash === d1.restoredHash);
+    (d1.mismatched.length === 0 &&
+      d1.mismatchedSequences.length === 0 &&
+      d1.tables === summary.tables.length &&
+      d1.expectedHash === d1.restoredHash);
   return { run: summary.run, ok: sourcesOk && d1Ok, sources: sourceOut, d1, restoredAt };
 }
 

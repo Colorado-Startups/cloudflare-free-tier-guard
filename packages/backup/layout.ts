@@ -258,11 +258,17 @@ export interface TableRecord {
   readonly hash: string;
 }
 
+export interface SequenceRecord {
+  readonly name: string;
+  readonly seq: number;
+}
+
 export interface RunSummary {
   readonly version: 1;
   readonly run: string;
   readonly sources: Record<string, SourceRecord>;
   readonly tables: TableRecord[];
+  readonly sequences?: readonly SequenceRecord[] | undefined;
 }
 
 export async function mapLimit<T, R>(
