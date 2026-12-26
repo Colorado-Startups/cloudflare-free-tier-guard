@@ -290,21 +290,75 @@ function countTokenIdOrTextField(value: unknown, label: string): number {
   if (!Array.isArray(value) || value.length === 0) {
     throw new TypeError(`${label} must be a string or non-empty array of strings/token IDs`);
   }
-  if (typeof value[0] === "number" || Array.isArray(value[0])) {
-    return countTokenIdMatrix(value, label);
+  if (typeof value[0] === "number") {
+    return countNonNegativeTokenIds(value, label);
   }
-  if (typeof value[0] === "string") {
-    let tokens = 0;
-    for (let i = 0; i < value.length; i += 1) {
-      const item = value[i];
-      if (typeof item !== "string") {
-        throw new TypeError(`${label}[${i}] must be a string`);
-      }
+  let tokens = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i];
+    if (typeof item === "string") {
       tokens += estimateUtf8Tokens(item) + SEQUENCE_OVERHEAD_TOKENS;
+    } else if (Array.isArray(item)) {
+      tokens += countNonNegativeTokenIds(item, `${label}[${i}]`);
+    } else {
+      throw new TypeError(`${label}[${i}] must be a string or token-ID array`);
     }
-    return tokens;
   }
-  throw new TypeError(`${label} contains unsupported input elements`);
+  return tokens;
+}
+
+function measureMessageTokens(message: unknown, label: string): number {
+  if (!isPlainObject(message)) {
+    throw new TypeError(`Workers AI ${label} must be a plain object`);
+  }
+  let tokens = MESSAGE_OVERHEAD_TOKENS;
+  const { content, role, ...rest } = message;
+  if (role !== undefined) {
+    if (typeof role !== "string") {
+      throw new TypeError(`Workers AI ${label}.role must be a string`);
+    }
+    tokens += estimateUtf8Tokens(role);
+  }
+  if (typeof content === "string") {
+    tokens += estimateUtf8Tokens(content);
+  } else if (content === null || content === undefined) {
+    // Empty content allowed (e.g. assistant tool-call message).
+  } else if (Array.isArray(content)) {
+    for (let j = 0; j < content.length; j += 1) {
+      const part = content[j];
+      if (typeof part === "string") {
+        tokens += estimateUtf8Tokens(part);
+      } else if (isPlainObject(part)) {
+        const partType = typeof part.type === "string" ? part.type.toLowerCase() : undefined;
+        if (partType !== undefined && MULTIMODAL_PART_TYPES.has(partType)) {
+          throw new TypeError(`Workers AI multimodal message part "${partType}" cannot be safely bounded`);
+        }
+        for (const key of Object.keys(part)) {
+          if (MULTIMODAL_PART_KEYS.has(key) && part[key] !== undefined) {
+            throw new TypeError(`Workers AI message part field "${key}" cannot be safely bounded`);
+          }
+        }
+        if ((partType === undefined || partType === "text") && typeof part.text === "string") {
+          tokens += estimateUtf8Tokens(part.text) + 4;
+        } else {
+          throw new TypeError(`Workers AI ${label}.content[${j}] cannot be safely bounded`);
+        }
+      } else {
+        throw new TypeError(`Workers AI ${label}.content[${j}] must be a string or text part object`);
+      }
+    }
+  } else {
+    throw new TypeError(`Workers AI ${label}.content must be a string, array, or null`);
+  }
+  if (Object.keys(rest).length > 0) {
+    assertNoBinaryOrStream(rest, label);
+    const json = JSON.stringify(rest);
+    if (json === undefined) {
+      throw new TypeError(`Workers AI ${label} cannot be serialized`);
+    }
+    tokens += estimateUtf8Tokens(json);
+  }
+  return tokens;
 }
 
 /**
@@ -344,57 +398,19 @@ export function measureInputTokens(input: unknown): number {
       throw new TypeError("Workers AI payload messages must be a non-empty array");
     }
     hasBoundableInput = true;
-    for (let i = 0; i < input.messages.length; i += 1) {
-      const message = input.messages[i];
-      if (!isPlainObject(message)) {
-        throw new TypeError(`Workers AI messages[${i}] must be a plain object`);
-      }
-      tokens += MESSAGE_OVERHEAD_TOKENS;
-      const { content, role, ...rest } = message;
-      if (role !== undefined) {
-        if (typeof role !== "string") {
-          throw new TypeError(`Workers AI messages[${i}].role must be a string`);
+    if (Array.isArray(input.messages[0])) {
+      for (let i = 0; i < input.messages.length; i += 1) {
+        const conversation = input.messages[i];
+        if (!Array.isArray(conversation) || conversation.length === 0) {
+          throw new TypeError(`Workers AI messages[${i}] must be a non-empty conversation array`);
         }
-        tokens += estimateUtf8Tokens(role);
-      }
-      if (typeof content === "string") {
-        tokens += estimateUtf8Tokens(content);
-      } else if (content === null || content === undefined) {
-        // Empty content allowed (e.g. assistant tool-call message).
-      } else if (Array.isArray(content)) {
-        for (let j = 0; j < content.length; j += 1) {
-          const part = content[j];
-          if (typeof part === "string") {
-            tokens += estimateUtf8Tokens(part);
-          } else if (isPlainObject(part)) {
-            const partType = typeof part.type === "string" ? part.type.toLowerCase() : undefined;
-            if (partType !== undefined && MULTIMODAL_PART_TYPES.has(partType)) {
-              throw new TypeError(`Workers AI multimodal message part "${partType}" cannot be safely bounded`);
-            }
-            for (const key of Object.keys(part)) {
-              if (MULTIMODAL_PART_KEYS.has(key) && part[key] !== undefined) {
-                throw new TypeError(`Workers AI message part field "${key}" cannot be safely bounded`);
-              }
-            }
-            if ((partType === undefined || partType === "text") && typeof part.text === "string") {
-              tokens += estimateUtf8Tokens(part.text) + 4;
-            } else {
-              throw new TypeError(`Workers AI messages[${i}].content[${j}] cannot be safely bounded`);
-            }
-          } else {
-            throw new TypeError(`Workers AI messages[${i}].content[${j}] must be a string or text part object`);
-          }
+        for (let j = 0; j < conversation.length; j += 1) {
+          tokens += measureMessageTokens(conversation[j], `messages[${i}][${j}]`);
         }
-      } else {
-        throw new TypeError(`Workers AI messages[${i}].content must be a string, array, or null`);
       }
-      if (Object.keys(rest).length > 0) {
-        assertNoBinaryOrStream(rest, `messages[${i}]`);
-        const json = JSON.stringify(rest);
-        if (json === undefined) {
-          throw new TypeError(`Workers AI messages[${i}] cannot be serialized`);
-        }
-        tokens += estimateUtf8Tokens(json);
+    } else {
+      for (let i = 0; i < input.messages.length; i += 1) {
+        tokens += measureMessageTokens(input.messages[i], `messages[${i}]`);
       }
     }
   }

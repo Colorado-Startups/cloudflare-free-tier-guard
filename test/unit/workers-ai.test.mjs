@@ -327,6 +327,36 @@ test("worstCaseNeurons conservatively bounds token-dense text, token-ID arrays, 
   assert.equal(worstCaseNeurons(embModel, { text: ids1d }), neuronsForTokens(embModel, 1_004, 0));
   assert.equal(worstCaseNeurons(embModel, { input: ids2d }), neuronsForTokens(embModel, 2_008, 0));
 
+  // Mixed string + token-ID batches (both orders) and nested text-only conversations.
+  assert.equal(
+    measureInputTokens({ input: ["First", [1, 2, 3]] }),
+    5 + 4 + 3 + 4,
+  );
+  assert.equal(
+    measureInputTokens({ input: [[1, 2, 3], "First"] }),
+    3 + 4 + 5 + 4,
+  );
+  assert.throws(() => measureInputTokens({ input: ["First", [-1]] }), TypeError);
+  assert.throws(() => measureInputTokens({ input: [1, "First"] }), TypeError);
+  const batchedMsgs = {
+    messages: [
+      [{ role: "user", content: "First" }],
+      [{ role: "user", content: "Second" }],
+    ],
+  };
+  assert.equal(measureInputTokens(batchedMsgs), (16 + 4 + 5) + (16 + 4 + 6));
+  assert.throws(
+    () =>
+      measureInputTokens({
+        messages: [
+          [{ role: "user", content: "First" }],
+          [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/a.png" } }] }],
+        ],
+      }),
+    TypeError,
+  );
+  assert.throws(() => measureInputTokens({ messages: [[]] }), TypeError);
+
   // Fail closed on unbounded / malformed payloads and non-token models.
   assert.throws(() => worstCaseNeurons(model, {}), TypeError);
   assert.throws(() => worstCaseNeurons(model, null), TypeError);
