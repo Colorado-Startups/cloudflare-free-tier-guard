@@ -6,6 +6,7 @@ import {
   DEFAULT_SAFE_DAILY_NEURON_CAP,
   IMAGE_MODEL_NEURON_RATES,
   MODEL_NEURON_RATES,
+  ModelRefusedError,
   SPEECH_MODEL_NEURON_RATES,
   WORKERS_AI_FREE_NEURONS,
   WORKERS_AI_MODELS,
@@ -14,6 +15,7 @@ import {
   checkGrounding,
   createWorkersAiClient,
   estimateNeurons,
+  forwardedWorkersAiOptions,
   getWorkersAiModel,
   isBlockingSafetyVerdict,
   isExcludedWorkersAiModelId,
@@ -460,4 +462,76 @@ test("isRefusedUnbilledError recognizes 5016, 3042, and 3006 while keeping holds
   assert.equal(isRefusedUnbilledError(new Error("503 service unavailable")), false);
   assert.equal(isRefusedUnbilledError(Object.assign(new Error("timed out"), { name: "TimeoutError" })), false);
   assert.equal(isRefusedUnbilledError(Object.assign(new Error("aborted"), { name: "AbortError" })), false);
+});
+
+test("forwardedWorkersAiOptions rejects gateway by default and forwards validated gateway with signal when allowed (#20)", () => {
+  const model = "@cf/openai/gpt-oss-20b";
+  const controller = new AbortController();
+  const gateway = { id: "edge-gw", skipCache: true };
+
+  assert.throws(() => forwardedWorkersAiOptions(model, { gateway }), ModelRefusedError);
+  assert.throws(() => forwardedWorkersAiOptions(model, { gateway }, { allowGateway: false }), ModelRefusedError);
+  assert.throws(() => forwardedWorkersAiOptions(model, []), ModelRefusedError);
+
+  assert.deepEqual(forwardedWorkersAiOptions(model, { gateway }, { allowGateway: true }), { gateway });
+  assert.deepEqual(forwardedWorkersAiOptions(model, { signal: controller.signal }, { allowGateway: true }), {
+    signal: controller.signal,
+  });
+  const both = forwardedWorkersAiOptions(model, { gateway, signal: controller.signal }, { allowGateway: true });
+  assert.deepEqual(both, { gateway, signal: controller.signal });
+  assert.equal(forwardedWorkersAiOptions(model, {}, { allowGateway: true }), undefined);
+
+  for (const bad of [null, {}, { id: "   " }, { id: 123 }, "edge-gw", []]) {
+    assert.throws(() => forwardedWorkersAiOptions(model, { gateway: bad }, { allowGateway: true }), ModelRefusedError);
+  }
+});
+
+test("tapSseUsage counts native response chunks and parses JSON frames containing literal [DONE] (#21)", async () => {
+  const encoder = new TextEncoder();
+  let cancelledRead = null;
+  const nativeStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: {"response":"hello world"}\n\n'));
+      controller.enqueue(encoder.encode('data: {"response": " again"}\n\n'));
+    },
+    cancel() {},
+  });
+  const wrappedNative = tapSseUsage(nativeStream, {
+    onEnd: async () => {},
+    onCancel: async (read) => {
+      cancelledRead = read;
+    },
+  });
+  const reader = wrappedNative.getReader();
+  await reader.read();
+  await reader.read();
+  await reader.cancel("client closed");
+  assert.ok(cancelledRead);
+  assert.equal(cancelledRead.frames, 2);
+  assert.equal(cancelledRead.chars, "hello world".length + " again".length);
+
+  let endedRead = null;
+  const doneInTextStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(
+        encoder.encode('data: {"response":"marker [DONE] kept","usage":{"prompt_tokens":12,"completion_tokens":4}}\n\n'),
+      );
+      controller.enqueue(encoder.encode("data: [DONE]\r\n\r\n"));
+      controller.close();
+    },
+  });
+  const wrappedDone = tapSseUsage(doneInTextStream, {
+    onEnd: async (read) => {
+      endedRead = read;
+    },
+    onCancel: async () => {},
+  });
+  const dReader = wrappedDone.getReader();
+  while (!(await dReader.read()).done) {
+    // drain
+  }
+  assert.ok(endedRead);
+  assert.equal(endedRead.frames, 1);
+  assert.equal(endedRead.chars, "marker [DONE] kept".length);
+  assert.deepEqual(endedRead.usage, { prompt_tokens: 12, completion_tokens: 4 });
 });
