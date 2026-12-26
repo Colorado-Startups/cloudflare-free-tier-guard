@@ -20,6 +20,10 @@
     "./resend": {
       "types": "./dist/packages/resend/index.d.ts",
       "default": "./dist/packages/resend/index.js"
+    },
+    "./backup": {
+      "types": "./dist/packages/backup/index.d.ts",
+      "default": "./dist/packages/backup/index.js"
     }
   },
   "files": [

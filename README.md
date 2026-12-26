@@ -20,7 +20,7 @@ flowchart LR
 | Resend Contacts | `1,000` contacts max | `950` safe cap, `60`s expiring leases, SHA-256 suppression ledger | `CFG-3` |
 | MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, hibernating WS relay | `CFG-5` |
 
-## What Ships Now (`CFG-1`, `CFG-2`, `CFG-3`)
+## What Ships Now (`CFG-1`, `CFG-2`, `CFG-3`, `CFG-4`)
 
 | Export / File | Purpose |
 | --- | --- |
@@ -35,6 +35,7 @@ flowchart LR
 | `createWorkersAiClient()` | Zero-retry typed client (`runText`, `runJson`, `embed`, `generateImage`, `transcribe`, `listModels`) with optional D1 budget (`./workers-ai`) |
 | `parseLlamaGuardVerdict()`, `checkGrounding()` | Fail-closed Llama Guard 3 safety verifier and deterministic grounding/echo checker (`./workers-ai`) |
 | `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `recordEmailSuppression()`, `buildRawPlainTextEmail()` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppression ledger, SQL migrations, and zero-dep RFC 5322 MIME builder (`./resend`) |
+| `runBackup()`, `runDrill()`, `runRestore()`, `pruneRuns()`, `backupConfigProblems()`, `createBackupWorkflowStepAdapter()` | Configurable D1 + R2 Cloudflare Workflow backup engine (`9` GB / `100k` Class A guards), immutable object copying, and zero-egress SHA-256 scratch-bucket restore drills returning counts and hashes only (`./backup`) |
 | `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
 
 ## Resend Marketing vs Transactional Separation
@@ -71,7 +72,7 @@ if (!check.allowed) {
 | `CFG-1` | Bootstrap repo, SEO/AEO docs, core budget guards, and zero-dep `workerd` CI harness | Done (#1) |
 | `CFG-2` | Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, and zero-retry `env.AI` client | Done |
 | `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Done |
-| `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Todo |
+| `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Done |
 | `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Todo |
 
 ## Local Checks
