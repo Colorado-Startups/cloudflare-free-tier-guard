@@ -165,6 +165,7 @@ export async function runBackup(
   const sources = validateSources(options.sources);
   const policy = resolveBackupPolicy(options);
   assertSourceBuckets(env, sources);
+  const runTime = runStarted(run).getTime();
 
   const started = await step.do("start", async () => tools.now());
   const check = await step.do("check the backup bucket and storage", async () => {
@@ -265,7 +266,7 @@ export async function runBackup(
     return true;
   });
   const pruned = await step.do("prune old runs", () =>
-    pruneRuns(env.backupBucket, run, runStarted(run).getTime(), policy),
+    pruneRuns(env.backupBucket, run, runTime, policy),
   );
   const finished = await step.do("finish", async () => tools.now());
   return {

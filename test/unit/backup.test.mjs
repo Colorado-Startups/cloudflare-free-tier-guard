@@ -118,6 +118,15 @@ test("backupConfigProblems validates isolation, routes, crons, workflow name, an
   const opts = { sourceBuckets: ["FILES"], workflowClass: "AppBackup" };
   assert.deepEqual(backupConfigProblems(goodBackup, primary, opts), []);
 
+  const withoutDbNames = {
+    ...goodBackup,
+    d1_databases: [
+      { binding: "DB", database_id: "db-1" },
+      { binding: "SCRATCH_DB", database_id: "db-2" },
+    ],
+  };
+  assert.deepEqual(backupConfigProblems(withoutDbNames, primary, opts), []);
+
   const badBackup = {
     ...goodBackup,
     workers_dev: true,

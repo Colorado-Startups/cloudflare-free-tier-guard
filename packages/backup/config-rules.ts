@@ -96,7 +96,8 @@ export function backupConfigProblems(
   if (
     db &&
     scratchDb &&
-    (db.database_id === scratchDb.database_id || db.database_name === scratchDb.database_name)
+    (db.database_id === scratchDb.database_id ||
+      (Boolean(db.database_name) && db.database_name === scratchDb.database_name))
   ) {
     problems.push(`${scratchDbBinding} is the primary Worker's database`);
   }
