@@ -17,7 +17,6 @@
 
 ## Residual Risks
 
-- `CFG-1` evaluates caller-supplied counters only; atomic D1 reservation and zero-retry `env.AI` enforcement arrive in `CFG-2`.
 - Resend contact cap enforcement and SHA-256 suppression storage arrive in `CFG-3`.
 - Cross-region D1+R2 backup and restore drills arrive in `CFG-4`.
 - Hardened `/mcp`, A2A, and `/link` WebSocket routing arrive in `CFG-5`.

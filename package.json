@@ -6,12 +6,16 @@
   "type": "module",
   "exports": {
     ".": {
-      "types": "./dist/packages/core/index.d.ts",
-      "default": "./dist/packages/core/index.js"
+      "types": "./dist/packages/index.d.ts",
+      "default": "./dist/packages/index.js"
     },
     "./core": {
       "types": "./dist/packages/core/index.d.ts",
       "default": "./dist/packages/core/index.js"
+    },
+    "./workers-ai": {
+      "types": "./dist/packages/workers-ai/index.d.ts",
+      "default": "./dist/packages/workers-ai/index.js"
     }
   },
   "files": [

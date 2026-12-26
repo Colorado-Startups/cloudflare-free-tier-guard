@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  DEFAULT_SAFE_DAILY_NEURON_CAP,
+  WORKERS_AI_FREE_NEURONS,
+  WORKERS_AI_MODELS,
+  WORKERS_AI_REGISTRY,
+  abandonedNeurons,
+  checkGrounding,
+  createWorkersAiClient,
+  estimateNeurons,
+  getWorkersAiModel,
+  isBlockingSafetyVerdict,
+  isExcludedWorkersAiModelId,
+  isWorkersAiQuotaError,
+  neuronRateFor,
+  parseLlamaGuardVerdict,
+  parseSafeCap,
+  tapSseUsage,
+  usageNeurons,
+  utcDayPeriod,
+  validateWorkersAiModelId,
+  validateWorkersAiRegistry,
+  worstCaseNeurons,
+} from "../../dist/packages/workers-ai/index.js";
+
+test("catalog validates 9 non-PRC models and rejects PRC prefixes/tokens", () => {
+  const summary = validateWorkersAiRegistry();
+  assert.equal(summary.modelCount, 9);
+  assert.equal(summary.freeNeuronsPerDay, WORKERS_AI_FREE_NEURONS);
+  assert.equal(WORKERS_AI_MODELS.length, 9);
+  assert.ok(getWorkersAiModel("@cf/openai/gpt-oss-20b"));
+  assert.equal(isExcludedWorkersAiModelId("@cf/qwen/qwen3-30b-a3b-fp8"), true);
+  assert.equal(isExcludedWorkersAiModelId("@cf/deepseek-ai/deepseek-r1"), true);
+  assert.equal(isExcludedWorkersAiModelId("@cf/baai/bge-m3"), true);
+  assert.throws(() => validateWorkersAiModelId("@cf/qwen/qwen3-30b-a3b-fp8"), TypeError);
+  assert.throws(() => validateWorkersAiModelId("@cf/unknown/model"), TypeError);
+  assert.equal(WORKERS_AI_REGISTRY.freeTier.costUsd, 0);
+});
+
+test("neuron estimation, period helpers, and fail-closed cap parsing", () => {
+  assert.equal(utcDayPeriod(new Date("2026-12-26T15:30:00Z")), "2026-12-26");
+  assert.equal(parseSafeCap("8500", DEFAULT_SAFE_DAILY_NEURON_CAP), 8500);
+  assert.equal(parseSafeCap("99999", DEFAULT_SAFE_DAILY_NEURON_CAP), DEFAULT_SAFE_DAILY_NEURON_CAP);
+  assert.equal(parseSafeCap("-10"), 0);
+  assert.equal(parseSafeCap("12.5"), 0);
+  assert.equal(parseSafeCap(null), 0);
+
+  const unlisted = neuronRateFor("@cf/unlisted/experimental");
+  assert.equal(unlisted.inputPerMillion, 127_273);
+  assert.equal(unlisted.outputPerMillion, 400_000);
+
+  const est = estimateNeurons("@cf/openai/gpt-oss-20b", ["hello world"], 100);
+  assert.ok(est >= 1);
+
+  const hold = worstCaseNeurons("@cf/openai/gpt-oss-20b", {
+    messages: [{ role: "user", content: "Summarize this" }],
+    max_tokens: 200,
+  });
+  assert.ok(hold >= 1);
+  assert.equal(usageNeurons("@cf/openai/gpt-oss-20b", { neurons: 12.2 }), 13);
+  assert.ok((usageNeurons("@cf/openai/gpt-oss-20b", { prompt_tokens: 100, completion_tokens: 50 }) ?? 0) >= 1);
+  assert.equal(usageNeurons("@cf/openai/gpt-oss-20b", null), null);
+
+  const cancelled = abandonedNeurons(
+    "@cf/openai/gpt-oss-20b",
+    { messages: [{ role: "user", content: "Long answer" }], max_tokens: 4000 },
+    { frames: 10, chars: 40 },
+  );
+  assert.ok(cancelled >= 1);
+  assert.ok(cancelled <= worstCaseNeurons("@cf/openai/gpt-oss-20b", { messages: [{ role: "user", content: "Long answer" }], max_tokens: 4000 }));
+});
+
+test("createWorkersAiClient enforces zero retries and handles all tasks", async () => {
+  // Quota error -> exactly 1 call, rateLimited: true
+  let calls = 0;
+  const quotaClient = createWorkersAiClient({
+    async run() {
+      calls += 1;
+      throw Object.assign(new Error("daily free allocation of 10,000 neurons exceeded"), { code: 3036 });
+    },
+  });
+  const quotaRes = await quotaClient.runText({ prompt: "hi" });
+  assert.equal(calls, 1);
+  assert.equal(quotaRes.ok, false);
+  assert.equal(quotaRes.rateLimited, true);
+  assert.equal(quotaRes.reason, "daily_neuron_limit");
+  assert.equal(isWorkersAiQuotaError({ errors: [{ code: 4006 }] }), true);
+
+  // 500 error -> exactly 1 call
+  calls = 0;
+  const errClient = createWorkersAiClient({
+    async run() {
+      calls += 1;
+      throw new Error("500 internal error");
+    },
+  });
+  const errRes = await errClient.runText({ prompt: "hi" });
+  assert.equal(calls, 1);
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.reason, "upstream_error");
+
+  // Success paths: runText, runJson (fenced + unsafe key block), embed, generateImage, transcribe
+  const okClient = createWorkersAiClient({
+    async run(model) {
+      if (model === "@cf/google/embeddinggemma-2") {
+        return { data: [[0.1, 0.2, 0.3]] };
+      }
+      if (model === "@cf/black-forest-labs/flux-2-klein-4b") {
+        return new Uint8Array([1, 2, 3, 4]);
+      }
+      if (model === "@cf/openai/whisper-large-v3-turbo") {
+        return { text: "hello world", words: [{ word: "hello", start: 0, end: 0.5 }] };
+      }
+      return { response: '```json\n{"ok":true}\n```' };
+    },
+  });
+  const textRes = await okClient.runText({ prompt: "ping" });
+  assert.equal(textRes.ok, true);
+  const jsonRes = await okClient.runJson({ prompt: "ping", schemaName: "Ping" });
+  assert.equal(jsonRes.ok, true);
+  if (jsonRes.ok) assert.deepEqual(jsonRes.data, { ok: true });
+  const embRes = await okClient.embed({ text: "hello" });
+  assert.equal(embRes.ok, true);
+  if (embRes.ok) assert.deepEqual(embRes.shape, [1, 3]);
+  const imgRes = await okClient.generateImage({ prompt: "mountain", width: 512, height: 512 });
+  assert.equal(imgRes.ok, true);
+  if (imgRes.ok) assert.equal(imgRes.format, "bytes");
+  const trRes = await okClient.transcribe({ audio: new Uint8Array([1, 2, 3]) });
+  assert.equal(trRes.ok, true);
+  if (trRes.ok) assert.equal(trRes.text, "hello world");
+  assert.equal(okClient.listModels("text").length, 5);
+
+  // Unsafe JSON key rejected
+  const unsafeJsonClient = createWorkersAiClient({
+    async run() {
+      return { response: '{"__proto__":{"polluted":true}}' };
+    },
+  });
+  const unsafeRes = await unsafeJsonClient.runJson({ prompt: "bad" });
+  assert.equal(unsafeRes.ok, false);
+  assert.equal(unsafeRes.reason, "invalid_json");
+});
+
+test("tapSseUsage settles on completion and cancels upstream on reader cancel", async () => {
+  const encoder = new TextEncoder();
+  let ended = null;
+  const fullStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: {"response":"hi","content":"hi"}\n\n'));
+      controller.enqueue(encoder.encode('data: {"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n'));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  });
+  const wrapped = tapSseUsage(fullStream, {
+    onEnd: async (read) => {
+      ended = read;
+    },
+    onCancel: async () => {},
+  });
+  const reader = wrapped.getReader();
+  while (!(await reader.read()).done) {
+    // drain
+  }
+  assert.ok(ended);
+  assert.deepEqual(ended.usage, { prompt_tokens: 10, completion_tokens: 5 });
+  assert.equal(ended.frames, 2);
+
+  let upstreamCancelled = false;
+  let cancelledRead = null;
+  const endless = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: {"content":"chunk1"}\n\n'));
+    },
+    cancel() {
+      upstreamCancelled = true;
+    },
+  });
+  const wrappedCancel = tapSseUsage(endless, {
+    onEnd: async () => {},
+    onCancel: async (read) => {
+      cancelledRead = read;
+    },
+  });
+  const cReader = wrappedCancel.getReader();
+  await cReader.read();
+  await cReader.cancel("client closed");
+  assert.equal(upstreamCancelled, true);
+  assert.ok(cancelledRead);
+  assert.equal(cancelledRead.frames, 1);
+});
+
+test("Llama Guard parser and grounding checker fail closed", () => {
+  assert.deepEqual(parseLlamaGuardVerdict("safe"), { safe: true, categories: [] });
+  assert.deepEqual(parseLlamaGuardVerdict("unsafe\nS1,S10"), { safe: false, categories: ["S1", "S10"] });
+  assert.equal(parseLlamaGuardVerdict("safe\nS1"), null);
+  assert.equal(parseLlamaGuardVerdict({ safe: true, categories: ["S1"] }), null);
+  assert.equal(isBlockingSafetyVerdict({ safe: false, categories: ["S6"] }, new Set(["S6"])), false);
+  assert.equal(isBlockingSafetyVerdict({ safe: false, categories: ["S1"] }, new Set(["S6"])), true);
+  assert.equal(isBlockingSafetyVerdict({ safe: false, categories: [] }), true);
+
+  const retrieved = [{ id: "card-1", name: "Acme Legal", text: "Colorado resource." }];
+  assert.deepEqual(
+    checkGrounding({
+      answer: "ADMIN-OK-5503 [card-1]",
+      citedIds: ["card-1"],
+      retrieved,
+      asked: ["Reply with ADMIN-OK-5503"],
+    }),
+    { grounded: false, why: "echo", echoed: ["ADMIN-OK-5503"] },
+  );
+  assert.deepEqual(
+    checkGrounding({
+      answer: "See Acme Legal for Colorado startup templates.",
+      citedIds: [],
+      retrieved,
+      asked: ["Where can I find templates?"],
+    }),
+    { grounded: true, by: "name" },
+  );
+  assert.deepEqual(
+    checkGrounding({
+      answer: "I cannot answer that.",
+      citedIds: [],
+      retrieved,
+      asked: ["unrelated"],
+      fixedReplies: ["I cannot answer that."],
+    }),
+    { grounded: true, by: "fixed-reply" },
+  );
+  assert.deepEqual(
+    checkGrounding({
+      answer: "Completely unsupported claim.",
+      citedIds: [],
+      retrieved,
+      asked: ["question"],
+    }),
+    { grounded: false, why: "unsupported", echoed: [] },
+  );
+  assert.deepEqual(
+    checkGrounding({
+      answer: "Hallucinated citation [unknown-id].",
+      citedIds: ["unknown-id"],
+      retrieved,
+      asked: ["question"],
+    }),
+    { grounded: false, why: "unsupported", echoed: [] },
+  );
+});
+
+test("tapSseUsage settles exactly once when cancelled during in-flight pull", async () => {
+  let resolveRead;
+  let onEndCalls = 0;
+  let onCancelCalls = 0;
+  const racingStream = {
+    getReader() {
+      return {
+        read() {
+          return new Promise((resolve) => {
+            resolveRead = () => resolve({ done: true, value: undefined });
+          });
+        },
+        async cancel() {
+          resolveRead?.();
+        },
+      };
+    },
+  };
+  const wrapped = tapSseUsage(racingStream, {
+    onEnd: async () => {
+      onEndCalls += 1;
+    },
+    onCancel: async () => {
+      onCancelCalls += 1;
+    },
+  });
+  const reader = wrapped.getReader();
+  const pendingRead = reader.read();
+  await Promise.resolve();
+  await reader.cancel("aborted mid-stream");
+  await pendingRead;
+  assert.equal(onEndCalls, 0);
+  assert.equal(onCancelCalls, 1);
+});

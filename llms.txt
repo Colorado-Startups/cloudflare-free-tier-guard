@@ -15,9 +15,14 @@
 - **Hardened 429 Response:** `createBudgetExceededResponse()` sets `Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and optional `Retry-After`.
 - **Workerd CI Harness:** `@cloudflare/vitest-plugin` + `wrangler.jsonc` with synthetic zero-UUID D1 and R2 bindings (`remoteBindings: false`).
 
+## Exports
+
+- `.` -> `dist/packages/index.js` / `dist/packages/index.d.ts` (re-exports `./core` and `./workers-ai`)
+- `./core` -> `dist/packages/core/index.js` / `dist/packages/core/index.d.ts`
+- `./workers-ai` -> `dist/packages/workers-ai/index.js` / `dist/packages/workers-ai/index.d.ts` (atomic D1 `spend_counters` Neuron cap, SSE `tapSseUsage`, non-PRC Workers AI catalog, zero-retry client, Llama Guard 3 verifier, and deterministic grounding checker)
+
 ## Planned Roadmap (Board #57)
 
-- `CFG-2`: Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, zero-retry `env.AI` client.
 - `CFG-3`: Resend `950`-contact cap, `60`s expiring leases, append-only SHA-256 suppression engine.
 - `CFG-4`: Cross-region D1 + R2 backup Cloudflare Workflow and SHA-256 restore drills.
 - `CFG-5`: Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WebSocket relay.
