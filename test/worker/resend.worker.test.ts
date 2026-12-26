@@ -20,10 +20,29 @@ function dbHandle(): ResendD1DatabaseLike & { exec(sql: string): Promise<unknown
 
 async function execStatements(sql: string): Promise<void> {
   const db = dbHandle();
-  const statements = sql
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  const statements: string[] = [];
+  let current = "";
+  let inTrigger = false;
+  for (const line of sql.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^CREATE\s+TRIGGER\b/i.test(trimmed)) {
+      inTrigger = true;
+    }
+    current += `${line}\n`;
+    if (inTrigger) {
+      if (/\bEND;\s*$/i.test(trimmed)) {
+        statements.push(current.trim().replace(/;\s*$/, ""));
+        current = "";
+        inTrigger = false;
+      }
+    } else if (trimmed.endsWith(";")) {
+      const stmt = current.trim().replace(/;\s*$/, "");
+      if (stmt.length > 0) statements.push(stmt);
+      current = "";
+    }
+  }
+  const tail = current.trim().replace(/;\s*$/, "");
+  if (tail.length > 0) statements.push(tail);
   for (const stmt of statements) {
     await db.prepare(stmt).run();
   }
@@ -667,5 +686,65 @@ describe("standalone slot-only resend guard in workerd D1 (#17)", () => {
       { slotMode: "standalone", now: t0, fetchImpl },
     );
     expect(explicitStandalone).toEqual({ status: "synced", outcome: "ok" });
+  });
+});
+
+describe("internationalized email matching via email_normalized (#24)", () => {
+  beforeEach(async () => {
+    await resetSchema();
+  });
+
+  it("syncs, unsubscribes, and backfills non-ASCII emails without false cap_deferred", async () => {
+    const db = dbHandle();
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+    await seedMember("m-i18n", "User@Éxample.org");
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: "ct_i18n" }), { status: 201 });
+
+    const synced = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-i18n", email: "user@éxample.org", optedIn: true },
+      { contactCap: 5, now: t0, fetchImpl },
+    );
+    expect(synced).toBe("synced");
+
+    const afterSync = await db
+      .prepare("SELECT email_normalized, resend_synced, resend_sync_status FROM community_members WHERE id = 'm-i18n'")
+      .first<{ email_normalized: string | null; resend_synced: number; resend_sync_status: string }>();
+    expect(afterSync).toEqual({
+      email_normalized: "user@éxample.org",
+      resend_synced: 1,
+      resend_sync_status: "synced",
+    });
+
+    const unsub = await unsubscribeResendContact(
+      db,
+      TEST_ENV,
+      { memberId: "m-i18n", email: "USER@ÉXAMPLE.ORG" },
+      { now: t0, fetchImpl: async () => new Response(null, { status: 200 }) },
+    );
+    expect(unsub).toBe("ok");
+    const afterUnsub = await db
+      .prepare("SELECT resend_sync_status FROM community_members WHERE id = 'm-i18n'")
+      .first<{ resend_sync_status: string }>();
+    expect(afterUnsub?.resend_sync_status).toBe("suppressed");
+
+    // Slot sync backfills NULL email_normalized and matches suppressed non-ASCII member.
+    await seedMember("m-i18n-sup", "Ñoño@Ünicode.org", 0, "suppressed", 0);
+    const slotSup = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "ñoño@ünicode.org" },
+      { contactCap: 5, now: t0, fetchImpl },
+    );
+    expect(slotSup).toEqual({ status: "suppressed", outcome: null });
+
+    // Trigger clears email_normalized when raw SQL updates email without updating email_normalized.
+    await db.prepare("UPDATE community_members SET email = 'other@example.org' WHERE id = 'm-i18n'").run();
+    const afterEmailChange = await db
+      .prepare("SELECT email_normalized FROM community_members WHERE id = 'm-i18n'")
+      .first<{ email_normalized: string | null }>();
+    expect(afterEmailChange?.email_normalized).toBeNull();
   });
 });
