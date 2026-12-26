@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Minimal structural declarations for workerd test harness (zero @cloudflare/workers-types dep).
 
+interface D1Meta {
+  changes?: number | undefined;
+}
+
 interface D1Result<T = unknown> {
   results?: readonly T[] | undefined;
+  meta?: D1Meta | undefined;
 }
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
   first<T = unknown>(colName?: string): Promise<T | null>;
-  run(): Promise<unknown>;
+  all<T = unknown>(): Promise<D1Result<T>>;
+  run(): Promise<D1Result>;
 }
 
 interface D1Database {

@@ -20,7 +20,7 @@ flowchart LR
 | Resend Contacts | `1,000` contacts max | `950` safe cap, `60`s expiring leases, SHA-256 suppression ledger | `CFG-3` |
 | MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, hibernating WS relay | `CFG-5` |
 
-## What Ships Now (`CFG-1`, `CFG-2`)
+## What Ships Now (`CFG-1`, `CFG-2`, `CFG-3`)
 
 | Export / File | Purpose |
 | --- | --- |
@@ -34,7 +34,13 @@ flowchart LR
 | `createMeteredWorkersAiBinding()` | Wraps `env.AI` with pre-flight D1 Neuron holds, `@cf/` & non-PRC model enforcement, gateway refusal, and unbilled-refusal release (`./workers-ai`) |
 | `createWorkersAiClient()` | Zero-retry typed client (`runText`, `runJson`, `embed`, `generateImage`, `transcribe`, `listModels`) with optional D1 budget (`./workers-ai`) |
 | `parseLlamaGuardVerdict()`, `checkGrounding()` | Fail-closed Llama Guard 3 safety verifier and deterministic grounding/echo checker (`./workers-ai`) |
+| `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `recordEmailSuppression()`, `buildRawPlainTextEmail()` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppression ledger, SQL migrations, and zero-dep RFC 5322 MIME builder (`./resend`) |
 | `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
+
+## Resend Marketing vs Transactional Separation
+
+- **Marketing / newsletter / community contact syncs** MUST go through `syncResendContactGuarded()` or `syncSlotResendContactGuarded()` so every write honors the `950`-contact `$0` cap, `60`s expiring leases, and append-only SHA-256 `email_suppressions` ledger.
+- **User-requested transactional auth emails** (verification links, magic sign-in, password resets) are sent directly via `sendResendEmail()` or `sendPlainTextEmail()` WITHOUT reserving a Resend contact slot or adding the address to any marketing list.
 
 ## Quickstart
 
@@ -64,7 +70,7 @@ if (!check.allowed) {
 | --- | --- | --- |
 | `CFG-1` | Bootstrap repo, SEO/AEO docs, core budget guards, and zero-dep `workerd` CI harness | Done (#1) |
 | `CFG-2` | Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, and zero-retry `env.AI` client | Done |
-| `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Todo |
+| `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Done |
 | `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Todo |
 | `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Todo |
 

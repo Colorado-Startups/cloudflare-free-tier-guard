@@ -16,6 +16,10 @@
     "./workers-ai": {
       "types": "./dist/packages/workers-ai/index.d.ts",
       "default": "./dist/packages/workers-ai/index.js"
+    },
+    "./resend": {
+      "types": "./dist/packages/resend/index.d.ts",
+      "default": "./dist/packages/resend/index.js"
     }
   },
   "files": [
