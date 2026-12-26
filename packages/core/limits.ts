@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: Apache-2.0
+// Zero-dollar Cloudflare Free Tier constants and fail-closed budget guards.
+// Zero node:* imports: compatible with Cloudflare Workers (workerd) and Node >=24.
+
+export interface WorkersAiFreeTierLimits {
+  readonly neuronsPerDay: number;
+  readonly resetUtc: "00:00";
+  readonly quotaExceededStatus: 429;
+  readonly costUsd: 0;
+}
+
+export interface WorkersFreeTierLimits {
+  readonly requestsPerDay: number;
+  readonly cpuMsPerInvocation: number;
+}
+
+export interface D1FreeTierLimits {
+  readonly storageGb: number;
+  readonly rowsReadPerDay: number;
+  readonly rowsWrittenPerDay: number;
+}
+
+export interface R2FreeTierLimits {
+  readonly storageGbLimit: number;
+  readonly storageGbSafeCap: number;
+  readonly classAOpsPerMonthLimit: number;
+  readonly classAOpsPerMonthSafeCap: number;
+  readonly classBOpsPerMonthLimit: number;
+}
+
+export interface CloudflareFreeTierLimits {
+  readonly workersAi: WorkersAiFreeTierLimits;
+  readonly workers: WorkersFreeTierLimits;
+  readonly d1: D1FreeTierLimits;
+  readonly r2: R2FreeTierLimits;
+}
+
+export interface ResendFreeTierLimits {
+  readonly maxContactsLimit: number;
+  readonly safeContactCap: number;
+  readonly reservationLeaseSeconds: number;
+  readonly emailsPerMonthLimit: number;
+  readonly emailsPerDayLimit: number;
+}
+
+export const CLOUDFLARE_FREE_TIER_LIMITS: CloudflareFreeTierLimits = Object.freeze({
+  workersAi: Object.freeze({
+    neuronsPerDay: 10_000,
+    resetUtc: "00:00",
+    quotaExceededStatus: 429,
+    costUsd: 0,
+  }),
+  workers: Object.freeze({
+    requestsPerDay: 100_000,
+    cpuMsPerInvocation: 10,
+  }),
+  d1: Object.freeze({
+    storageGb: 5,
+    rowsReadPerDay: 5_000_000,
+    rowsWrittenPerDay: 100_000,
+  }),
+  r2: Object.freeze({
+    storageGbLimit: 10,
+    storageGbSafeCap: 9,
+    classAOpsPerMonthLimit: 1_000_000,
+    classAOpsPerMonthSafeCap: 100_000,
+    classBOpsPerMonthLimit: 10_000_000,
+  }),
+});
+
+export const RESEND_FREE_TIER_LIMITS: ResendFreeTierLimits = Object.freeze({
+  maxContactsLimit: 1_000,
+  safeContactCap: 950,
+  reservationLeaseSeconds: 60,
+  emailsPerMonthLimit: 3_000,
+  emailsPerDayLimit: 100,
+});
+
+export interface BudgetCheckInput {
+  used: number;
+  requested: number;
+  cap: number;
+}
+
+export interface BudgetCheckResult {
+  allowed: boolean;
+  used: number;
+  requested: number;
+  projected: number;
+  cap: number;
+  remaining: number;
+  status: 200 | 429;
+}
+
+function assertNonNegativeSafeInteger(value: number, label: string): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative safe integer`);
+  }
+}
+
+/**
+ * Fail-closed integer budget evaluator for $0 free-tier caps.
+ * Throws RangeError on negative, float, NaN, Infinity, or unsafe integer inputs.
+ */
+export function evaluateFreeTierCap(input: BudgetCheckInput): BudgetCheckResult {
+  const { used, requested, cap } = input;
+  assertNonNegativeSafeInteger(used, "used");
+  assertNonNegativeSafeInteger(requested, "requested");
+  assertNonNegativeSafeInteger(cap, "cap");
+
+  const projected = used + requested;
+  if (!Number.isSafeInteger(projected)) {
+    throw new RangeError("used + requested exceeds Number.MAX_SAFE_INTEGER");
+  }
+
+  const allowed = projected <= cap;
+  const remaining = used >= cap ? 0 : cap - used;
+  return {
+    allowed,
+    used,
+    requested,
+    projected,
+    cap,
+    remaining,
+    status: allowed ? 200 : 429,
+  };
+}
+
+export interface BudgetExceededResponseOptions {
+  retryAfterSeconds?: number | undefined;
+  message?: string | undefined;
+}
+
+/**
+ * Creates a hardened HTTP 429 JSON response when a free-tier cap is reached.
+ */
+export function createBudgetExceededResponse(
+  resource: string,
+  options: BudgetExceededResponseOptions = {},
+): Response {
+  const cleanResource = String(resource || "resource").trim() || "resource";
+  const retryAfter = options.retryAfterSeconds;
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  if (retryAfter !== undefined) {
+    assertNonNegativeSafeInteger(retryAfter, "retryAfterSeconds");
+    headers.set("Retry-After", String(retryAfter));
+  }
+  const message =
+    options.message ?? `Free-tier safety cap reached for ${cleanResource}.`;
+  return new Response(
+    JSON.stringify({
+      error: "free_tier_cap_exceeded",
+      resource: cleanResource,
+      message,
+    }),
+    {
+      status: 429,
+      headers,
+    },
+  );
+}
+
+export interface WorkerdCompatibilityReport {
+  compatible: boolean;
+  missingGlobals: string[];
+}
+
+/**
+ * Verifies required Web Standard runtime globals without touching node:* APIs.
+ */
+export function checkWorkerdRuntimeCompatibility(): WorkerdCompatibilityReport {
+  const required: ReadonlyArray<[string, unknown]> = [
+    ["crypto.subtle", globalThis.crypto?.subtle],
+    ["Headers", globalThis.Headers],
+    ["Request", globalThis.Request],
+    ["Response", globalThis.Response],
+    ["URL", globalThis.URL],
+  ];
+  const missingGlobals: string[] = [];
+  for (const [name, ref] of required) {
+    if (ref === undefined || ref === null) {
+      missingGlobals.push(name);
+    }
+  }
+  return {
+    compatible: missingGlobals.length === 0,
+    missingGlobals,
+  };
+}
