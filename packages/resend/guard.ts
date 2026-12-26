@@ -484,6 +484,8 @@ export async function syncResendContactGuarded(
             .bind(heldClaimToken, heldClaimToken, nowIso, input.memberId, normalizedInput, heldClaimToken)
             .run();
         }
+        // Member row now owns the reserved slot; remove any duplicate anonymous slot.
+        await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
         return "failed";
       }
       const rollback = await db
@@ -818,6 +820,27 @@ export async function syncSlotResendContactGuarded(
           .bind(nowIso, emailHash, reclaimToken)
           .run();
       }
+      return { status: "suppressed", outcome: null };
+    }
+    const reclaimMember = await db
+      .prepare(
+        `SELECT m.resend_sync_status, mp.newsletter_opt_in
+         FROM community_members m
+         LEFT JOIN member_preferences mp ON mp.member_id = m.id
+         WHERE LOWER(TRIM(m.email)) = ?`,
+      )
+      .bind(normalized)
+      .first<{ resend_sync_status: string; newsletter_opt_in: number | null }>();
+    if (reclaimMember && (reclaimMember.resend_sync_status === "suppressed" || reclaimMember.newsletter_opt_in === 0)) {
+      const unsub = await unsubscribeResendEmail(apiKey, normalized, opts);
+      // Unsubscribe keeps the contact at Resend, so keep capacity reserved.
+      // Keep status 'reserving' if unsubscribe failed so a later retry re-attempts it.
+      await db
+        .prepare(
+          "UPDATE resend_contact_slots SET status = ?, claim_token = NULL, claim_expires_at = NULL, updated_at = ? WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
+        )
+        .bind(unsub === "ok" ? "synced" : "reserving", nowIso, emailHash, reclaimToken)
+        .run();
       return { status: "suppressed", outcome: null };
     }
     return await finishSlotAdd(reclaimToken, false);

@@ -467,6 +467,68 @@ describe("resend guard in workerd D1", () => {
     expect(called).toBe(true);
   });
 
+  it("transfers anonymous slot ownership on uncertain member sync failure and blocks member-suppressed slot reclaim", async () => {
+    const db = dbHandle();
+    const t0 = new Date("2026-12-02T00:00:00.000Z");
+    const email = "handoff@example.org";
+    const emailHash = await emailSha256Hex(email);
+    await db
+      .prepare(
+        "INSERT INTO resend_contact_slots (email_sha256, status, claim_token, claim_expires_at, created_at, updated_at) VALUES (?, 'synced', NULL, NULL, ?, ?)",
+      )
+      .bind(emailHash, t0.toISOString(), t0.toISOString())
+      .run();
+    await seedMember("m-handoff", email, 1, "pending", 0);
+
+    const failStatus = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-handoff", email, optedIn: true },
+      {
+        contactCap: 1,
+        now: t0,
+        fetchImpl: async () => {
+          throw new Error("timeout after create");
+        },
+      },
+    );
+    expect(failStatus).toBe("failed");
+    const countRow = await db
+      .prepare("SELECT (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots) AS n")
+      .first<{ n: number }>();
+    expect(countRow?.n).toBe(1);
+
+    // Reclaiming an expired reserving slot for a member-suppressed address must not POST /contacts.
+    await db
+      .prepare(
+        "INSERT INTO resend_contact_slots (email_sha256, status, claim_token, claim_expires_at, created_at, updated_at) VALUES (?, 'reserving', 'old', ?, ?, ?)",
+      )
+      .bind(await emailSha256Hex("msup@example.org"), "2026-12-01T00:00:00.000Z", t0.toISOString(), t0.toISOString())
+      .run();
+    await seedMember("m-sup-slot", "msup@example.org", 0, "suppressed", 0);
+    const methods: string[] = [];
+    const reclaimRes = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "msup@example.org" },
+      {
+        contactCap: 2,
+        now: t0,
+        fetchImpl: async (_url, init) => {
+          methods.push(init?.method ?? "GET");
+          return new Response(null, { status: 200 });
+        },
+      },
+    );
+    expect(reclaimRes).toEqual({ status: "suppressed", outcome: null });
+    expect(methods).toEqual(["PATCH"]);
+    const msupSlot = await db
+      .prepare("SELECT status FROM resend_contact_slots WHERE email_sha256 = ?")
+      .bind(await emailSha256Hex("msup@example.org"))
+      .first<{ status: string }>();
+    expect(msupSlot?.status).toBe("synced");
+  });
+
   it("compensating unsubscribe updates status even when a concurrent opt-out flips preference", async () => {
     const db = dbHandle();
     await seedMember("m-optout", "flip@example.org", 1, "pending", 0);
