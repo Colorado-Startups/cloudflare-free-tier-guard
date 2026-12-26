@@ -1,6 +1,6 @@
 # cloudflare-free-tier-guard
 
-Zero-dollar (`$0`) Cloudflare Free Tier guardrails for startups (`Apache-2.0`): strict fail-closed budget caps, zero-dependency `workerd` compatibility harness, and upcoming Workers AI Neuron caps, Resend 950-contact lease guards, D1+R2 backup/restore drills, and hardened MCP/A2A edge routing.
+Zero-dollar (`$0`) Cloudflare Free Tier guardrails for startups (`Apache-2.0`): strict fail-closed budget caps, zero-dependency `workerd` compatibility harness, atomic Workers AI Neuron caps, Resend `950`-contact lease guards, D1+R2 backup/restore drills, and hardened MCP/A2A edge routing.
 
 ```mermaid
 flowchart LR
@@ -11,7 +11,7 @@ flowchart LR
 
 ## Free-Tier Guardrails Targeted
 
-| Resource | Free-Tier Limit | Safety Cap / Rule | Planned Module |
+| Resource | Free-Tier Limit | Safety Cap / Rule | Module |
 | --- | --- | --- | --- |
 | Workers AI | `10,000` Neurons / day (`00:00` UTC reset) | Atomic D1 reservation, zero retries, HTTP `429` | `CFG-2` |
 | Workers | `100,000` req / day, `10` ms CPU | Zero runtime dependencies, zero `node:*` imports | `CFG-1` |
@@ -31,11 +31,11 @@ flowchart LR
 | `checkWorkerdRuntimeCompatibility()` | Verifies Web Standard globals (`crypto.subtle`, `Headers`, `Request`, `Response`, `URL`) |
 | `reserveD1Budget()`, `reserveD1BudgetAll()`, `adjustD1Budget()` | Single-statement atomic D1 spend reservations, multi-meter atomic batches, and non-negative settlement (`./workers-ai`) |
 | `tapSseUsage()` | Zero-copy SSE stream wrapper settling `usage` frames on end or cancel with immediate upstream abort (`./workers-ai`) |
-| `createMeteredWorkersAiBinding()` | Wraps `env.AI` with pre-flight D1 Neuron holds, `@cf/` & non-PRC model enforcement, gateway refusal, and unbilled-refusal release (`./workers-ai`) |
+| `createMeteredWorkersAiBinding()` | Wraps `env.AI` with pre-flight D1 Neuron holds (`measureInputTokens` UTF-8 bytes + token-ID arrays), `@cf/` & non-PRC model enforcement, gateway refusal, unbounded-payload rejection, and unbilled-refusal release (`./workers-ai`) |
 | `createWorkersAiClient()` | Zero-retry typed client (`runText`, `runJson`, `embed`, `generateImage`, `transcribe`, `listModels`) with optional D1 budget (`./workers-ai`) |
 | `parseLlamaGuardVerdict()`, `checkGrounding()` | Fail-closed Llama Guard 3 safety verifier and deterministic grounding/echo checker (`./workers-ai`) |
-| `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `recordEmailSuppression()`, `buildRawPlainTextEmail()` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppression ledger, SQL migrations, and zero-dep RFC 5322 MIME builder (`./resend`) |
-| `runBackup()`, `runDrill()`, `runRestore()`, `pruneRuns()`, `backupConfigProblems()`, `createBackupWorkflowStepAdapter()` | Configurable D1 + R2 Cloudflare Workflow backup engine (`9` GB / `100k` Class A guards), immutable object copying, and zero-egress SHA-256 scratch-bucket restore drills returning counts and hashes only (`./backup`) |
+| `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `recordEmailSuppression()`, `buildRawPlainTextEmail()` | Lease-guarded `950`-contact D1 sync (retaining capacity on uncertain timeouts and expired leases), slotless suppression enforcement, confirmed unsubscribe reconciliation, append-only SHA-256 suppression ledger, SQL migrations, and zero-dep RFC 5322 MIME builder (`./resend`) |
+| `runBackup()`, `runDrill()`, `runRestore()`, `pruneRuns()`, `backupConfigProblems()`, `createBackupWorkflowStepAdapter()`, `verifyBackupConsistency()` | Configurable D1 + R2 Cloudflare Workflow backup engine (pre-write `9` GB / `100k` Class A guards across blobs, manifests, schema, row pages, and summary), true SQLite rowid paging, streaming PK/FK snapshot consistency checks, immutable object copying, and zero-egress SHA-256 scratch-bucket restore drills returning counts and hashes only (`./backup`) |
 | `createMcpWorkerHandler()`, `createServerCardHandler()`, `createAgentCardHandler()`, `buildMcpAppCardHtml()`, `HibernatingLinkRelay` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay without OAuth/token issuance (`./edge`) |
 | `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
 
@@ -70,11 +70,18 @@ if (!check.allowed) {
 
 | Card | Milestone | Status |
 | --- | --- | --- |
-| `CFG-1` | Bootstrap repo, SEO/AEO docs, core budget guards, and zero-dep `workerd` CI harness | Done (#1) |
-| `CFG-2` | Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, and zero-retry `env.AI` client | Done |
-| `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Done |
-| `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Done |
-| `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Done |
+| `CFG-1` | Bootstrap repo, SEO/AEO docs, core budget guards, and zero-dep `workerd` CI harness | Done ([#1](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/1)) |
+| `CFG-2` | Atomic D1 `$0` Workers AI spend cap, SSE usage settlement, and zero-retry `env.AI` client | Done ([#4](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/4), [#34](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/34)) |
+| `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Done ([#5](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/5), [#35](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/35)) |
+| `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Done ([#6](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/6), [#36](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/36)) |
+| `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Done ([#22](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/22)) |
+| `CFG-6` | Cloudflare Artifacts free-tier guard (`1,000` ops/day, `100` MB / `32` MB caps) | Todo |
+| `CFG-7` | SQLite Durable Object alarm, row, and storage free-tier guard | Todo |
+| `CFG-8` | Extract hibernating Durable Object WebSocket `/link` relay (`./link`) | Todo |
+| `CFG-9` | Workers KV, D1 row/size, Cron Trigger, and Workflows free-tier guards | Todo |
+| `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Todo |
+| `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | Todo |
+| `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Todo |
 
 ## Local Checks
 
