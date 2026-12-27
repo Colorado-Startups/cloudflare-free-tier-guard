@@ -535,3 +535,22 @@ test("tapSseUsage counts native response chunks and parses JSON frames containin
   assert.equal(endedRead.chars, "marker [DONE] kept".length);
   assert.deepEqual(endedRead.usage, { prompt_tokens: 12, completion_tokens: 4 });
 });
+
+test("createWorkersAiClient encodes 1 MiB audio under 10 ms CPU when Uint8Array.prototype.toBase64 is available", async () => {
+  const oneMiB = new Uint8Array(1024 * 1024);
+  oneMiB.fill(0x5a);
+  const client = createWorkersAiClient({
+    async run(_model, input) {
+      return { text: `len:${input.audio.length}` };
+    },
+  });
+  const startCpu = process.cpuUsage();
+  const res = await client.transcribe({ audio: oneMiB });
+  const deltaCpu = process.cpuUsage(startCpu);
+  const cpuMs = (deltaCpu.user + deltaCpu.system) / 1000;
+  assert.equal(res.ok, true);
+  assert.equal(res.text, `len:${Math.ceil(oneMiB.byteLength / 3) * 4}`);
+  if (typeof Uint8Array.prototype.toBase64 === "function") {
+    assert.ok(cpuMs < 10, `expected 1 MiB audio encoding CPU < 10 ms, got ${cpuMs.toFixed(3)} ms`);
+  }
+});

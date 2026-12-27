@@ -430,6 +430,10 @@ function validateOptionalSystem(system: unknown, maxChars: number, usedChars: nu
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
+  const nativeToBase64 = (bytes as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (typeof nativeToBase64 === "function") {
+    return nativeToBase64.call(bytes);
+  }
   let binary = "";
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
