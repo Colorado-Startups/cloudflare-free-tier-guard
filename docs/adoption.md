@@ -21,6 +21,7 @@ npm install @colorado-startups/cloudflare-free-tier-guard
 | `@colorado-startups/cloudflare-free-tier-guard/artifacts` | Cloudflare Artifacts daily ops ratio weighting, storage/push/file/object/repo caps, naming guard, and atomic D1 ops ledger |
 | `@colorado-startups/cloudflare-free-tier-guard/link` | Standalone hibernating Durable Object WebSocket `/link` relay decoupled from auth via injected hooks |
 | `@colorado-startups/cloudflare-free-tier-guard/platform` | Workers KV, D1 row/size/query/param, Workflows step/state/concurrency, and Workers Cron Trigger/account guards with atomic D1 ledgers |
+| `@colorado-startups/cloudflare-free-tier-guard/telemetry` | Zero-PII unified `spend_counters` budget snapshot, atomic Worker headroom middleware (`RateLimit-*` / `X-Free-Tier-Headroom` / `waitUntil` alerts), and authenticated `GET`/`HEAD` budget health handler |
 | `@colorado-startups/cloudflare-free-tier-guard/edge` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A `agent-card.json`, MCP Apps, `/link` relay |
 
 ## 1. Workers AI + Atomic D1 Neuron Cap
@@ -329,6 +330,57 @@ export async function guardPlatformAction(
   }
   return null;
 }
+```
+
+## 9. Unified Budget Snapshot, Headroom Middleware & Operator Health
+
+```ts
+import {
+  DEFAULT_FREE_TIER_METERS,
+  TELEMETRY_METER_PRESETS,
+  createBudgetHealthHandler,
+  createFreeTierGuardMiddleware,
+  createResendContactsMeterSpec,
+  getFreeTierBudgetSnapshot,
+} from "@colorado-startups/cloudflare-free-tier-guard/telemetry";
+
+interface Env {
+  DB: D1Database;
+  OPS_TOKEN: string;
+}
+
+const withFreeTierGuard = createFreeTierGuardMiddleware<Env, ExecutionContext>({
+  getDb: (env) => env.DB,
+  meters: [
+    { ...TELEMETRY_METER_PRESETS.workersRequests, amount: 1 },
+    { ...TELEMETRY_METER_PRESETS.kvWrites, amount: 1 },
+  ],
+  alertDedupeWindowMs: 60_000,
+  onThreshold: (event) => {
+    // Strictly zero-PII metadata: meter, window, period, used, cap, remaining, severity, blocked.
+    console.warn("budget_threshold", event);
+  },
+});
+
+const handleBudgetHealth = createBudgetHealthHandler<Env>({
+  authorize: (req, env) => req.headers.get("authorization") === `Bearer ${env.OPS_TOKEN}`,
+  getDb: (env) => env.DB,
+  meters: DEFAULT_FREE_TIER_METERS,
+  extraMeters: async () => [createResendContactsMeterSpec(0)],
+});
+
+export async function readOperatorSnapshot(env: Env) {
+  return getFreeTierBudgetSnapshot(env.DB, DEFAULT_FREE_TIER_METERS);
+}
+
+export default {
+  fetch: withFreeTierGuard(async (request, env) => {
+    if (new URL(request.url).pathname === "/health/budget") {
+      return handleBudgetHealth(request, env);
+    }
+    return new Response("ok");
+  }),
+};
 ```
 
 ## Verification & Release Checks

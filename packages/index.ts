@@ -6,6 +6,7 @@ export * from "./backup/index.js";
 export * from "./durable-objects/index.js";
 export * from "./artifacts/index.js";
 export * from "./platform/index.js";
+export * from "./telemetry/index.js";
 export {
   DEFAULT_LINK_LIMITS,
   HibernatingLinkRelayController,
