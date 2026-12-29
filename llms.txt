@@ -36,11 +36,12 @@
 ## Roadmap (Board #57)
 
 - Current version: `1.0.0` (all 11 subpath exports covered by strict SemVer `2.0.0`, `tools/check-pack.mjs` barrel parity and encapsulation checks, and `docs/adoption.md` SQL migrations matrix).
-- Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`), `CFG-6` (`#57`), `CFG-7` (`#51`, `#56`), `CFG-8` (`#58`), `CFG-9` (`#59`, `#61`), `CFG-10` (`#63`), `CFG-12` (`#52`, `#60`)
-- In progress: `CFG-11` (`#49` + `v1.0.0` pipeline merged; awaiting npmjs.org OIDC bootstrap for `v1.0.0`)
+- Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`), `CFG-6` (`#57`), `CFG-7` (`#51`, `#56`), `CFG-8` (`#58`), `CFG-9` (`#59`, `#61`), `CFG-10` (`#63`), `CFG-11` (`#49`, `#65`, `v1.0.0` on npmjs.org with OIDC provenance + GitHub Release), `CFG-12` (`#52`, `#60`)
+- In progress: none (all 12 Board #57 roadmap cards `CFG-1` through `CFG-12` are Done)
 
 ## Documentation
 
+- [npmjs.org](https://www.npmjs.com/package/@colorado-startups/cloudflare-free-tier-guard)
 - [README.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/README.md)
 - [docs/adoption.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/docs/adoption.md)
 - [CHANGELOG.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/CHANGELOG.md)
