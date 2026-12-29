@@ -99,7 +99,7 @@ import {
 export async function runNightlyBackup(env: BackupEnv, step: WorkflowStepLike) {
   const backupStep = createBackupWorkflowStepAdapter(step);
   const tools: BackupTools = { hash: digestBody, now: () => Date.now() };
-  const run = runIdAt(new Date());
+  const run = runIdAt(new Date(), "nightly");
   const options = { sources: ["uploads"] };
 
   const backup = await runBackup(env, backupStep, run, tools, options);
