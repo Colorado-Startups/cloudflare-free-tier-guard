@@ -28,11 +28,16 @@ const FIXED_NOW = new Date("2026-12-28T23:00:00.000Z"); // 3600s until UTC midni
 function createMockSqlStorage(options = {}) {
   const rows = new Map();
   let dbSize = options.databaseSize;
+  let tableCreated = false;
 
   const exec = (query, ...bindings) => {
     const trimmed = query.trim();
     if (trimmed.startsWith("CREATE TABLE IF NOT EXISTS spend_counters")) {
+      tableCreated = true;
       return { toArray: () => [] };
+    }
+    if (trimmed.startsWith("SELECT 1 FROM sqlite_master")) {
+      return { toArray: () => (tableCreated ? [{ 1: 1 }] : []) };
     }
     if (trimmed.startsWith("SELECT used FROM spend_counters")) {
       const [meter, period] = bindings;
@@ -427,6 +432,7 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
   });
   assert.equal(storageDenied.allowed, false);
   assert.equal(storageDenied.breachedMetric, "storage_bytes");
+  assert.deepEqual(storageDenied.used, ok.used);
   assert.deepEqual(getDurableObjectSqlUsage(storage, FIXED_NOW), ok.used);
 
   // Multi-object account-wide storage check: two 2 GB objects + third growing 400 MB -> 600 MB blocked.
@@ -603,6 +609,9 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
       databaseSize: 1_000,
       exec(query) {
         const trimmed = query.trim();
+        if (trimmed.startsWith("SELECT 1 FROM sqlite_master")) {
+          return { toArray: () => [] };
+        }
         if (trimmed.startsWith("CREATE TABLE")) {
           headroomCreates += 1;
           return { toArray: () => [] };

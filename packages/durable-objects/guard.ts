@@ -734,6 +734,13 @@ function readDatabaseSizeBytes(sql: DurableObjectSqlStorageLike): number | null 
     : null;
 }
 
+function hasSpendCountersTable(sql: DurableObjectSqlStorageLike): boolean {
+  const rows = sql
+    .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'spend_counters'")
+    .toArray();
+  return rows.length > 0;
+}
+
 function readSnapshotFromSql(sql: DurableObjectSqlStorageLike, period: string): DurableObjectSqlUsage {
   const requests = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.requests, period);
   const gbSecondsMilli = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.gbSecondsMilli, period);
@@ -950,16 +957,19 @@ export function reserveDurableObjectSqlBudget(
         "accountStoredBytes + requestedStorageBytes + ledgerPageHeadroomBytes",
       ) > req.storageBytesCap
     ) {
-      throw new SqlBudgetAbort("storage_bytes", {
-        period: req.period,
-        requests: 0,
-        gbSecondsMilli: 0,
-        gbSeconds: 0,
-        sqlRowsRead: 0,
-        sqlRowsWritten: 0,
-        alarms: 0,
-        databaseSizeBytes: preWriteDbSize,
-      });
+      const snapshot: DurableObjectSqlUsage = hasSpendCountersTable(storage.sql)
+        ? readSnapshotFromSql(storage.sql, req.period)
+        : {
+            period: req.period,
+            requests: 0,
+            gbSecondsMilli: 0,
+            gbSeconds: 0,
+            sqlRowsRead: 0,
+            sqlRowsWritten: 0,
+            alarms: 0,
+            databaseSizeBytes: preWriteDbSize,
+          };
+      throw new SqlBudgetAbort("storage_bytes", snapshot);
     }
 
     ensureDurableObjectSpendCountersTable(storage);

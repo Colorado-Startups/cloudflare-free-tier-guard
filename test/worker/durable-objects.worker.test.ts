@@ -183,6 +183,8 @@ describe("Durable Objects free-tier guard in workerd", () => {
     const headroomDenied = (await headroomDeniedRes.json()) as DurableObjectSqlReservationResult;
     expect(headroomDenied.allowed).toBe(false);
     expect(headroomDenied.breachedMetric).toBe("storage_bytes");
+    expect(headroomDenied.used.requests).toBe(1);
+    expect(headroomDenied.used.sqlRowsWritten).toBe(expectedWrites);
 
     const usageAfterRes = await SELF.fetch(
       `https://example.test/do/usage?name=cfg7-test&now=${encodeURIComponent(FIXED_NOW.toISOString())}`,
