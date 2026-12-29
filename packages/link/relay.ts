@@ -202,6 +202,7 @@ export class HibernatingLinkRelayController<TEnv = unknown> implements Hibernati
   private readonly requestLimiter: RateLimiter;
   private readonly upgradeLimiter: RateLimiter;
   private readonly pending = new Map<number, PendingAsk>();
+  private readingBodies = 0;
   private nextId = 0;
 
   constructor(
@@ -354,7 +355,11 @@ export class HibernatingLinkRelayController<TEnv = unknown> implements Hibernati
       const strangers = this.state.getWebSockets().filter((ws) => readAttachment(ws).ok !== true);
       while (strangers.length >= this.limits.maxPendingHandshakes) {
         const oldest = strangers.shift();
-        oldest?.close(4002, "Too many sockets waiting to sign in");
+        try {
+          oldest?.close(4002, "Too many sockets waiting to sign in");
+        } catch {
+          // Socket may already be closed.
+        }
       }
     }
 
@@ -418,25 +423,45 @@ export class HibernatingLinkRelayController<TEnv = unknown> implements Hibernati
       });
     }
 
-    const app = this.getAuthenticatedSocket();
-    if (!app) {
+    if (request.signal?.aborted) {
+      return createLinkJsonRpcErrorResponse(499, "Client closed request.");
+    }
+
+    if (!this.getAuthenticatedSocket()) {
       return createLinkJsonRpcErrorResponse(503, "Remote client is not connected.");
     }
 
-    if (this.pending.size >= this.limits.maxConcurrentAsks) {
+    if (this.pending.size + this.readingBodies >= this.limits.maxConcurrentAsks) {
       return createLinkJsonRpcErrorResponse(429, "Too many concurrent relay requests.", {
         retryAfterSeconds: 1,
       });
     }
 
     const hasBody = method !== "GET" && method !== "HEAD";
-    const bodyRead = hasBody
-      ? await readBoundedBody(request, this.limits.maxBodyBytes)
-      : { ok: true as const, text: "", bytes: new Uint8Array(0) };
-    if (!bodyRead.ok) {
-      return bodyRead.status === 413
-        ? createLinkJsonRpcErrorResponse(413, "Request payload exceeds relay limit.")
-        : createLinkJsonRpcErrorResponse(400, bodyRead.error);
+    let bodyText = "";
+    this.readingBodies += 1;
+    try {
+      if (hasBody) {
+        const bodyRead = await readBoundedBody(request, this.limits.maxBodyBytes);
+        if (!bodyRead.ok) {
+          return bodyRead.status === 413
+            ? createLinkJsonRpcErrorResponse(413, "Request payload exceeds relay limit.")
+            : createLinkJsonRpcErrorResponse(400, bodyRead.error);
+        }
+        bodyText = bodyRead.text;
+      }
+    } finally {
+      this.readingBodies -= 1;
+    }
+
+    if (request.signal?.aborted) {
+      return createLinkJsonRpcErrorResponse(499, "Client closed request.");
+    }
+
+    // Re-check authenticated socket after awaiting body read to avoid sending on a stale socket.
+    const app = this.getAuthenticatedSocket();
+    if (!app) {
+      return createLinkJsonRpcErrorResponse(503, "Remote client is not connected.");
     }
 
     const id = ++this.nextId;
@@ -479,7 +504,7 @@ export class HibernatingLinkRelayController<TEnv = unknown> implements Hibernati
           method,
           path: targetUrl.pathname + targetUrl.search,
           headers: forwardedHeaders,
-          body: bodyRead.text,
+          body: bodyText,
         }),
       );
       const { status, headers: answered } = await head;
@@ -494,6 +519,7 @@ export class HibernatingLinkRelayController<TEnv = unknown> implements Hibernati
         outHeaders.set("Cache-Control", "no-store");
       }
       if (NO_BODY_STATUSES.has(status)) {
+        this.end(id);
         return new Response(null, { status, headers: outHeaders });
       }
       return new Response(readable, { status, headers: outHeaders });
@@ -513,22 +539,35 @@ export class HibernatingLinkRelayController<TEnv = unknown> implements Hibernati
   }
 
   async webSocketMessage(ws: LinkWebSocketLike, message: unknown): Promise<void> {
-    const budget = await this.enforceBudget({ kind: "ws_message", ws });
-    if (!budget.allowed) {
-      this.dropSocket(ws);
-      ws.close(1008, "Durable Object free-tier budget exceeded");
-      return;
-    }
-
+    // Reject malformed or oversized frames before charging DO budget SQL rows.
     const parsed = parseLinkFrame(message, this.limits.maxFrameBytes);
     if (!parsed.ok) {
-      ws.close(parsed.closeCode, parsed.error);
+      try {
+        ws.close(parsed.closeCode, parsed.error);
+      } catch {
+        // Socket may already be closed.
+      }
       return;
     }
 
     const validated = validateLinkClientFrame(parsed.frame, this.limits);
     if (!validated.ok) {
-      ws.close(1007, validated.error);
+      try {
+        ws.close(1007, validated.error);
+      } catch {
+        // Socket may already be closed.
+      }
+      return;
+    }
+
+    const budget = await this.enforceBudget({ kind: "ws_message", ws });
+    if (!budget.allowed) {
+      this.dropSocket(ws);
+      try {
+        ws.close(1008, "Durable Object free-tier budget exceeded");
+      } catch {
+        // Socket may already be closed.
+      }
       return;
     }
 
@@ -649,7 +688,11 @@ export class HibernatingLinkRelayController<TEnv = unknown> implements Hibernati
   private promoteSocket(ws: LinkWebSocketLike, metadata?: LinkAttachmentMetadata): void {
     for (const other of this.state.getWebSockets()) {
       if (other === ws || readAttachment(other).ok !== true) continue;
-      other.close(4000, "Replaced by a newer connection");
+      try {
+        other.close(4000, "Replaced by a newer connection");
+      } catch {
+        // Socket may already be closed.
+      }
       this.dropSocket(other);
     }
     writeAttachment(ws, {

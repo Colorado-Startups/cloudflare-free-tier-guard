@@ -371,7 +371,7 @@ test("createHibernatingLinkRelay enforces auth hooks, limits, budgets, streaming
     assert.equal(streamed.headers.get("Cache-Control"), "no-store");
     assert.equal(await streamed.text(), '{"a":1}');
 
-    // 204 no-body response.
+    // 204 no-body response releases pending slot immediately even without end frame.
     const noBodyPromise = relay.forwardRequest(
       new Request("https://example.org/mcp", {
         method: "POST",
@@ -382,10 +382,76 @@ test("createHibernatingLinkRelay enforces auth hooks, limits, budgets, streaming
     await new Promise((r) => setTimeout(r, 5));
     const req2 = ws1.sent.filter((m) => m.type === "request")[1];
     await relay.webSocketMessage(ws1, JSON.stringify({ type: "head", id: req2.id, status: 204 }));
-    await relay.webSocketMessage(ws1, JSON.stringify({ type: "end", id: req2.id }));
     const noBodyRes = await noBodyPromise;
     assert.equal(noBodyRes.status, 204);
     assert.equal(noBodyRes.body, null);
+    assert.equal(relay.getPendingCount(), 0);
+
+    // Pre-aborted request signal returns 499 without sending a frame or holding a slot.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const sentBeforeAbort = ws1.sent.length;
+    const preAbortRes = await relay.forwardRequest(
+      new Request("https://example.org/mcp", {
+        method: "POST",
+        headers: { authorization: "Bearer ok" },
+        body: "{}",
+        signal: preAborted.signal,
+      }),
+    );
+    assert.equal(preAbortRes.status, 499);
+    assert.equal(ws1.sent.length, sentBeforeAbort);
+    assert.equal(relay.getPendingCount(), 0);
+
+    // Concurrent calls racing across readBoundedBody still enforce maxConcurrentAsks = 1.
+    const slowStreamA = new ReadableStream({
+      start(ctrl) {
+        setTimeout(() => {
+          ctrl.enqueue(new TextEncoder().encode("{}"));
+          ctrl.close();
+        }, 15);
+      },
+    });
+    const slowReqA = relay.forwardRequest(
+      new Request("https://example.org/mcp", {
+        method: "POST",
+        headers: { authorization: "Bearer ok" },
+        body: slowStreamA,
+        duplex: "half",
+      }),
+    );
+    const racingReqB = await relay.forwardRequest(
+      new Request("https://example.org/mcp", {
+        method: "POST",
+        headers: { authorization: "Bearer ok" },
+        body: "{}",
+      }),
+    );
+    assert.equal(racingReqB.status, 429);
+    const resA = await slowReqA;
+    assert.equal(resA.status, 504);
+
+    // Malformed WS frame closes with 1007 without invoking checkBudget.
+    let budgetCalls = 0;
+    const budgetCheckState = makeFakeState();
+    const budgetCheckWs = makeFakeSocket();
+    budgetCheckState.acceptWebSocket(budgetCheckWs);
+    budgetCheckWs.serializeAttachment({ ok: true });
+    const budgetOrderRelay = createHibernatingLinkRelay(
+      budgetCheckState,
+      {},
+      {
+        appSecret: secret,
+        allowUnauthenticatedRequests: true,
+        checkBudget: () => {
+          budgetCalls += 1;
+          return { allowed: true, status: 200, breachedMetric: null, retryAfterSeconds: 0 };
+        },
+      },
+    );
+    await budgetOrderRelay.webSocketMessage(budgetCheckWs, "{bad-json");
+    assert.equal(budgetCheckWs.closeCode, 1007);
+    assert.equal(budgetCalls, 0);
 
     // Timeout returns 504.
     const timeoutRes = await relay.forwardRequest(
