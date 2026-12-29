@@ -48,6 +48,7 @@ const EXPECTED_EXPORTS = [
   "./artifacts",
   "./link",
   "./platform",
+  "./telemetry",
   "./edge",
 ];
 
@@ -270,7 +271,7 @@ function main() {
     const installedPkgRoot = join(consumerDir, "node_modules", ...pkg.name.split("/"));
     assertRuntimePurity(installedPkgRoot);
 
-    // Runtime ESM import smoke test across all 10 package.json exports.
+    // Runtime ESM import smoke test across all 11 package.json exports.
     const runtimeSmoke = `
 import assert from "node:assert/strict";
 import {
@@ -367,6 +368,25 @@ import {
   reserveKvD1DailyOps,
   reserveWorkflowD1Steps,
 } from "@colorado-startups/cloudflare-free-tier-guard/platform";
+import {
+  DEFAULT_CRITICAL_THRESHOLD_PCT,
+  DEFAULT_MIDDLEWARE_REQUEST_METERS,
+  DEFAULT_WARN_THRESHOLD_PCT,
+  FREE_TIER_METER_PRESETS,
+  MAX_SNAPSHOT_METERS,
+  SEVERITY_RANK,
+  TELEMETRY_SPEND_COUNTERS_MIGRATION_SQL,
+  TELEMETRY_SPEND_METERS,
+  applyBudgetHeaders,
+  createBudgetHealthHandler,
+  createDefaultFreeTierMeters,
+  createFreeTierGuardMiddleware,
+  evaluateMeterBudget,
+  formatFreeTierHeadroomHeader,
+  getFreeTierBudgetSnapshot,
+  secondsUntilUtcNextMonth,
+  selectMostConstrainedMeter,
+} from "@colorado-startups/cloudflare-free-tier-guard/telemetry";
 import {
   HibernatingLinkRelay,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -482,6 +502,34 @@ assert.equal(typeof getKvD1DailyUsage, "function");
 assert.equal(typeof reserveWorkflowD1Steps, "function");
 assert.equal(typeof getWorkflowD1StepsUsed, "function");
 
+assert.equal(DEFAULT_WARN_THRESHOLD_PCT, 80);
+assert.equal(DEFAULT_CRITICAL_THRESHOLD_PCT, 90);
+assert.equal(MAX_SNAPSHOT_METERS, 100);
+assert.equal(SEVERITY_RANK.exhausted, 3);
+assert.equal(TELEMETRY_SPEND_METERS.workersAiNeurons, "neurons");
+assert.equal(typeof TELEMETRY_SPEND_COUNTERS_MIGRATION_SQL, "string");
+assert.equal(Array.isArray(FREE_TIER_METER_PRESETS.workersAi), true);
+assert.equal(Array.isArray(DEFAULT_MIDDLEWARE_REQUEST_METERS), true);
+assert.equal(createDefaultFreeTierMeters().length > 0, true);
+assert.equal(
+  evaluateMeterBudget({
+    meter: "neurons",
+    period: "2026-12-28",
+    periodKind: "day",
+    used: 7_200,
+    cap: 9_000,
+    now: new Date("2026-12-28T12:00:00.000Z"),
+  }).severity,
+  "warn",
+);
+assert.equal(typeof getFreeTierBudgetSnapshot, "function");
+assert.equal(typeof selectMostConstrainedMeter, "function");
+assert.equal(typeof formatFreeTierHeadroomHeader, "function");
+assert.equal(typeof applyBudgetHeaders, "function");
+assert.equal(typeof createFreeTierGuardMiddleware, "function");
+assert.equal(typeof createBudgetHealthHandler, "function");
+assert.equal(typeof secondsUntilUtcNextMonth, "function");
+
 assert.equal(Array.isArray(SUPPORTED_PROTOCOL_VERSIONS), true);
 assert.equal(typeof createMcpWorkerHandler, "function");
 assert.equal(typeof buildServerCard, "function");
@@ -509,7 +557,7 @@ assert.equal(typeof verifyLinkNonce, "function");
       encoding: "utf8",
     });
 
-    // Strict TypeScript NodeNext and Bundler resolution checks across all 10 exports.
+    // Strict TypeScript NodeNext and Bundler resolution checks across all 11 exports.
     const typeSmokeSource = `
 import {
   CLOUDFLARE_FREE_TIER_LIMITS,
@@ -592,6 +640,21 @@ import {
   type WorkflowGuardResult,
 } from "@colorado-startups/cloudflare-free-tier-guard/platform";
 import {
+  applyBudgetHeaders,
+  createBudgetHealthHandler,
+  createDefaultFreeTierMeters,
+  createFreeTierGuardMiddleware,
+  evaluateMeterBudget,
+  formatFreeTierHeadroomHeader,
+  getFreeTierBudgetSnapshot,
+  selectMostConstrainedMeter,
+  type BudgetHealthPayload,
+  type BudgetMeterSpec,
+  type BudgetThresholdEvent,
+  type FreeTierBudgetSnapshot,
+  type MeterBudgetSnapshot,
+} from "@colorado-startups/cloudflare-free-tier-guard/telemetry";
+import {
   HibernatingLinkRelay,
   buildAgentCard,
   buildMcpAppUiResource,
@@ -663,6 +726,19 @@ export type CheckTypes = {
   platformKvUsed: typeof getKvD1DailyUsage;
   platformWfReserve: typeof reserveWorkflowD1Steps;
   platformWfUsed: typeof getWorkflowD1StepsUsed;
+  telemetryApplyHeaders: typeof applyBudgetHeaders;
+  telemetryHealth: typeof createBudgetHealthHandler;
+  telemetryDefaultMeters: typeof createDefaultFreeTierMeters;
+  telemetryMiddleware: typeof createFreeTierGuardMiddleware;
+  telemetryEvalMeter: typeof evaluateMeterBudget;
+  telemetryFormatHeader: typeof formatFreeTierHeadroomHeader;
+  telemetrySnapshotFn: typeof getFreeTierBudgetSnapshot;
+  telemetrySelectMeter: typeof selectMostConstrainedMeter;
+  telemetryHealthPayload: BudgetHealthPayload;
+  telemetrySpec: BudgetMeterSpec;
+  telemetryEvent: BudgetThresholdEvent;
+  telemetrySnapshot: FreeTierBudgetSnapshot;
+  telemetryMeterSnapshot: MeterBudgetSnapshot;
   relayClass: typeof HibernatingLinkRelay;
   relayFactory: typeof createLinkRelay;
   linkLimits: typeof DEFAULT_LINK_LIMITS;

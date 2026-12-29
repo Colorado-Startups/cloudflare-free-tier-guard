@@ -21,6 +21,7 @@ npm install @colorado-startups/cloudflare-free-tier-guard
 | `@colorado-startups/cloudflare-free-tier-guard/artifacts` | Cloudflare Artifacts daily ops ratio weighting, storage/push/file/object/repo caps, naming guard, and atomic D1 ops ledger |
 | `@colorado-startups/cloudflare-free-tier-guard/link` | Standalone hibernating Durable Object WebSocket `/link` relay decoupled from auth via injected hooks |
 | `@colorado-startups/cloudflare-free-tier-guard/platform` | Workers KV, D1 row/size/query/param, Workflows step/state/concurrency, and Workers Cron Trigger/account guards with atomic D1 ledgers |
+| `@colorado-startups/cloudflare-free-tier-guard/telemetry` | Unified zero-PII budget snapshot, `RateLimit-*` / `X-Free-Tier-Headroom` middleware, non-blocking `waitUntil` alerts, and authenticated health JSON |
 | `@colorado-startups/cloudflare-free-tier-guard/edge` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A `agent-card.json`, MCP Apps, `/link` relay |
 
 ## 1. Workers AI + Atomic D1 Neuron Cap
@@ -329,6 +330,54 @@ export async function guardPlatformAction(
   }
   return null;
 }
+```
+
+## 9. Unified Budget Snapshot, Headroom Middleware & Operator Health
+
+```ts
+import {
+  createBudgetHealthHandler,
+  createDefaultFreeTierMeters,
+  createFreeTierGuardMiddleware,
+} from "@colorado-startups/cloudflare-free-tier-guard/telemetry";
+
+interface Env {
+  DB: D1Database;
+  BACKUP_BUCKET: R2Bucket;
+  OPERATOR_TOKEN: string;
+}
+
+const guardMiddleware = createFreeTierGuardMiddleware<Env>({
+  getDb: (env) => env.DB,
+  additionalMeters: createDefaultFreeTierMeters({ includeResendContacts: true }),
+  onlyOnSeverityTransition: true,
+  onThreshold: async (event) => {
+    // Zero-PII payload: counts, caps, percentages, and severity only.
+    console.warn("budget_threshold", event.severity, event.blockedMeter);
+  },
+});
+
+const handleHealth = createBudgetHealthHandler<Env>({
+  getDb: (env) => env.DB,
+  authorize: (req, env) =>
+    req.headers.get("authorization") === `Bearer ${env.OPERATOR_TOKEN}`
+      ? { ok: true }
+      : { ok: false, status: 401, error: "unauthorized" },
+  meters: createDefaultFreeTierMeters({
+    includeResendContacts: true,
+    includeR2Buckets: true,
+  }),
+  snapshotOptions: (env) => ({ r2Buckets: [env.BACKUP_BUCKET] }),
+});
+
+export default {
+  fetch: guardMiddleware(async (request, env, ctx) => {
+    if (new URL(request.url).pathname === "/health/budget") {
+      return handleHealth(request, env, ctx);
+    }
+    return new Response("ok");
+  }),
+};
 ```
 
 ## Verification & Release Checks
