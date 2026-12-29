@@ -1038,11 +1038,12 @@ describe("internationalized email matching via email_normalized (#24)", () => {
     expect(skipDel.confirmedDeleted).toBe(false);
     expect(skipDel.slotRetained).toBe(true);
 
-    // Confirmed remote delete releases the slot and lets the next member sync.
+    // Confirmed remote delete passing the ORIGINAL memberId after local deletion
+    // succeeds because the retained slot corroborates memberId <-> emailHash.
     const confirmedDel = await deleteResendMemberContact(
       db,
       TEST_ENV,
-      { email: "leave1@example.org", suppressReason: "account_deleted" },
+      { memberId: "m-del-1", email: "leave1@example.org", suppressReason: "account_deleted" },
       {
         now,
         fetchImpl: async () => new Response(JSON.stringify({ deleted: true }), { status: 200 }),
@@ -1133,5 +1134,77 @@ describe("internationalized email matching via email_normalized (#24)", () => {
       .prepare("SELECT resend_synced, resend_sync_status FROM community_members WHERE id = 'm-stale'")
       .first<{ resend_synced: number; resend_sync_status: string }>();
     expect(staleMember).toEqual({ resend_synced: 0, resend_sync_status: "pending" });
+  });
+
+  it("CFG-12: batches 950-contact inventory seeding well under Free Worker 1,000 D1 query limit", async () => {
+    const db = dbHandle();
+    await db.prepare("DROP TABLE IF EXISTS member_preferences").run();
+    await db.prepare("DROP TABLE IF EXISTS community_members").run();
+
+    let queryCount = 0;
+    const countedDb: ResendD1DatabaseLike = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        const wrap = (s: typeof stmt) => ({
+          bind: (...vals: unknown[]) => wrap(s.bind(...vals)),
+          first: async <T,>(col?: string) => {
+            queryCount += 1;
+            return s.first<T>(col);
+          },
+          all: async <T,>() => {
+            queryCount += 1;
+            return s.all<T>();
+          },
+          run: async () => {
+            queryCount += 1;
+            return s.run();
+          },
+        });
+        return wrap(stmt);
+      },
+      async batch(stmts) {
+        queryCount += 1;
+        // Execute against real workerd D1 via underlying statements in test.
+        const out = [];
+        for (const st of stmts) {
+          // Wait: avoid incrementing queryCount inside helper batch.
+          queryCount -= 1;
+          out.push(await st.run());
+        }
+        return out;
+      },
+    };
+
+    const remote = Array.from({ length: 950 }, (_, idx) => ({
+      id: `ct_b_${idx + 1}`,
+      email: `batch-${idx + 1}@example.org`,
+      unsubscribed: idx < 50,
+      created_at: "2026-12-01T00:00:00.000Z",
+    }));
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      const after = url.searchParams.get("after");
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      const start = after ? remote.findIndex((r) => r.id === after) + 1 : 0;
+      const slice = remote.slice(start, start + limit);
+      return new Response(
+        JSON.stringify({ object: "list", has_more: start + limit < remote.length, data: slice }),
+        { status: 200 },
+      );
+    };
+
+    const res = await seedResendInventory(countedDb, TEST_ENV, {
+      slotMode: "standalone",
+      contactCap: 950,
+      pageSize: 100,
+      now: new Date("2026-12-02T00:00:00.000Z"),
+      fetchImpl,
+    });
+    expect(res.remoteContacts).toBe(950);
+    expect(res.remoteUnsubscribed).toBe(50);
+    expect(res.suppressionsRecorded).toBe(50);
+    expect(res.totalTrackedSlots).toBe(950);
+    expect(res.remainingBeforeCap).toBe(0);
+    expect(queryCount).toBeLessThan(30);
   });
 });
