@@ -17,6 +17,7 @@ npm install @colorado-startups/cloudflare-free-tier-guard
 | `@colorado-startups/cloudflare-free-tier-guard/workers-ai` | Atomic D1 `spend_counters` Neuron cap, metered `env.AI`, SSE usage tap, zero-retry client, safety guards |
 | `@colorado-startups/cloudflare-free-tier-guard/resend` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppressions, RFC 5322 MIME builder |
 | `@colorado-startups/cloudflare-free-tier-guard/backup` | Configurable D1 + R2 backup Workflow, pre-write R2 caps, SHA-256 scratch restore drills |
+| `@colorado-startups/cloudflare-free-tier-guard/durable-objects` | SQLite Durable Object daily, storage, class, alarm cadence, and atomic `spend_counters` guards |
 | `@colorado-startups/cloudflare-free-tier-guard/edge` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A `agent-card.json`, MCP Apps, `/link` relay |
 
 ## 1. Workers AI + Atomic D1 Neuron Cap
@@ -140,6 +141,41 @@ const handleAgentCard = createAgentCardHandler({
   version: "1.0.0",
   url: "https://example.org/mcp",
 });
+```
+
+## 5. SQLite Durable Object Free-Tier Guard
+
+```ts
+import {
+  canScheduleAlarm,
+  createDurableObjectBudgetExceededResponse,
+  reserveDurableObjectSqlBudget,
+  type DurableObjectStorageLike,
+} from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
+
+export function guardAlarmAndRequest(storage: DurableObjectStorageLike): Response | null {
+  const cadence = canScheduleAlarm({
+    intervalMs: 3_600_000,
+    activeObjects: 10,
+    estimatedDurationMsPerAlarm: 1_000,
+    estimatedSqlRowsReadPerAlarm: 50,
+    estimatedSqlRowsWrittenPerAlarm: 10,
+  });
+  if (!cadence.allowed) {
+    return createDurableObjectBudgetExceededResponse(cadence);
+  }
+
+  const reservation = reserveDurableObjectSqlBudget(storage, {
+    requests: 1,
+    durationMs: 250,
+    sqlRowsRead: 10,
+    sqlRowsWritten: 2,
+  });
+  if (!reservation.allowed) {
+    return createDurableObjectBudgetExceededResponse(reservation);
+  }
+  return null;
+}
 ```
 
 ## Verification & Release Checks

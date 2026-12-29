@@ -10,6 +10,7 @@ export {
   type BudgetExceededResponseOptions,
   type CloudflareFreeTierLimits,
   type D1FreeTierLimits,
+  type DurableObjectsFreeTierLimits,
   type R2FreeTierLimits,
   type ResendFreeTierLimits,
   type WorkerdCompatibilityReport,

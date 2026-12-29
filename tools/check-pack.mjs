@@ -44,6 +44,7 @@ const EXPECTED_EXPORTS = [
   "./workers-ai",
   "./resend",
   "./backup",
+  "./durable-objects",
   "./edge",
 ];
 
@@ -309,6 +310,20 @@ import {
   verifyBackupConsistency,
 } from "@colorado-startups/cloudflare-free-tier-guard/backup";
 import {
+  DURABLE_OBJECT_DEFAULT_MEMORY_MB,
+  DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS,
+  canScheduleAlarm,
+  createDurableObjectBudgetExceededResponse,
+  ensureDurableObjectSpendCountersTable,
+  estimateDurableObjectGbSeconds,
+  estimateDurableObjectMilliGbSeconds,
+  evaluateDurableObjectDailyGuard,
+  evaluateDurableObjectStorageGuard,
+  getDurableObjectSqlUsage,
+  reserveDurableObjectD1Budget,
+  reserveDurableObjectSqlBudget,
+} from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
+import {
   HibernatingLinkRelay,
   SUPPORTED_PROTOCOL_VERSIONS,
   buildAgentCard,
@@ -352,6 +367,19 @@ assert.equal(typeof backupConfigProblems, "function");
 assert.equal(typeof createBackupWorkflowStepAdapter, "function");
 assert.equal(typeof verifyBackupConsistency, "function");
 assert.equal(typeof readSequences, "function");
+
+assert.equal(DURABLE_OBJECT_DEFAULT_MEMORY_MB, 128);
+assert.equal(DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS, 60_000);
+assert.equal(typeof estimateDurableObjectGbSeconds, "function");
+assert.equal(typeof estimateDurableObjectMilliGbSeconds, "function");
+assert.equal(typeof evaluateDurableObjectDailyGuard, "function");
+assert.equal(typeof evaluateDurableObjectStorageGuard, "function");
+assert.equal(typeof canScheduleAlarm, "function");
+assert.equal(typeof createDurableObjectBudgetExceededResponse, "function");
+assert.equal(typeof ensureDurableObjectSpendCountersTable, "function");
+assert.equal(typeof reserveDurableObjectSqlBudget, "function");
+assert.equal(typeof getDurableObjectSqlUsage, "function");
+assert.equal(typeof reserveDurableObjectD1Budget, "function");
 
 assert.equal(Array.isArray(SUPPORTED_PROTOCOL_VERSIONS), true);
 assert.equal(typeof createMcpWorkerHandler, "function");
@@ -406,6 +434,16 @@ import {
   type BackupPolicy,
 } from "@colorado-startups/cloudflare-free-tier-guard/backup";
 import {
+  canScheduleAlarm,
+  createDurableObjectBudgetExceededResponse,
+  estimateDurableObjectGbSeconds,
+  evaluateDurableObjectDailyGuard,
+  evaluateDurableObjectStorageGuard,
+  reserveDurableObjectD1Budget,
+  reserveDurableObjectSqlBudget,
+  type DurableObjectStorageLike,
+} from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
+import {
   HibernatingLinkRelay,
   buildAgentCard,
   buildMcpAppUiResource,
@@ -445,6 +483,14 @@ export type CheckTypes = {
   drill: typeof runDrill;
   restore: typeof runRestore;
   consistency: typeof verifyBackupConsistency;
+  doGbSeconds: typeof estimateDurableObjectGbSeconds;
+  doDaily: typeof evaluateDurableObjectDailyGuard;
+  doStorage: typeof evaluateDurableObjectStorageGuard;
+  doAlarm: typeof canScheduleAlarm;
+  doExceeded: typeof createDurableObjectBudgetExceededResponse;
+  doReserveSql: typeof reserveDurableObjectSqlBudget;
+  doReserveD1: typeof reserveDurableObjectD1Budget;
+  doStorageType: DurableObjectStorageLike;
   relayClass: typeof HibernatingLinkRelay;
   relayFactory: typeof createLinkRelay;
   agentCard: typeof buildAgentCard;

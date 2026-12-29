@@ -28,11 +28,35 @@ export interface R2FreeTierLimits {
   readonly classBOpsPerMonthLimit: number;
 }
 
+export interface DurableObjectsFreeTierLimits {
+  readonly requestsPerDayLimit: number;
+  readonly requestsPerDaySafeCap: number;
+  readonly gbSecondsPerDayLimit: number;
+  readonly gbSecondsPerDaySafeCap: number;
+  readonly sqlRowsReadPerDayLimit: number;
+  readonly sqlRowsReadPerDaySafeCap: number;
+  readonly sqlRowsWrittenPerDayLimit: number;
+  readonly sqlRowsWrittenPerDaySafeCap: number;
+  readonly storageGbLimit: number;
+  readonly storageGbSafeCap: number;
+  readonly storageBytesLimit: number;
+  readonly storageBytesSafeCap: number;
+  readonly maxClassesPerAccount: number;
+  readonly safeClassesCap: number;
+  readonly alarmWallTimeSecondsMax: number;
+  readonly memoryMb: number;
+  readonly minAlarmIntervalMs: number;
+  readonly resetUtc: "00:00";
+  readonly quotaExceededStatus: 429;
+  readonly costUsd: 0;
+}
+
 export interface CloudflareFreeTierLimits {
   readonly workersAi: WorkersAiFreeTierLimits;
   readonly workers: WorkersFreeTierLimits;
   readonly d1: D1FreeTierLimits;
   readonly r2: R2FreeTierLimits;
+  readonly durableObjects: DurableObjectsFreeTierLimits;
 }
 
 export interface ResendFreeTierLimits {
@@ -65,6 +89,28 @@ export const CLOUDFLARE_FREE_TIER_LIMITS: CloudflareFreeTierLimits = Object.free
     classAOpsPerMonthLimit: 1_000_000,
     classAOpsPerMonthSafeCap: 100_000,
     classBOpsPerMonthLimit: 10_000_000,
+  }),
+  durableObjects: Object.freeze({
+    requestsPerDayLimit: 100_000,
+    requestsPerDaySafeCap: 90_000,
+    gbSecondsPerDayLimit: 13_000,
+    gbSecondsPerDaySafeCap: 11_700,
+    sqlRowsReadPerDayLimit: 5_000_000,
+    sqlRowsReadPerDaySafeCap: 4_500_000,
+    sqlRowsWrittenPerDayLimit: 100_000,
+    sqlRowsWrittenPerDaySafeCap: 90_000,
+    storageGbLimit: 5,
+    storageGbSafeCap: 4.5,
+    storageBytesLimit: 5_000_000_000,
+    storageBytesSafeCap: 4_500_000_000,
+    maxClassesPerAccount: 100,
+    safeClassesCap: 90,
+    alarmWallTimeSecondsMax: 900,
+    memoryMb: 128,
+    minAlarmIntervalMs: 60_000,
+    resetUtc: "00:00",
+    quotaExceededStatus: 429,
+    costUsd: 0,
   }),
 });
 

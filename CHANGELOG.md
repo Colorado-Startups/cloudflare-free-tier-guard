@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **SQLite Durable Object Free-Tier Guard (`./durable-objects`, `CFG-7`)**: Added deeply frozen `CLOUDFLARE_FREE_TIER_LIMITS.durableObjects` (`90%` safe caps for `100k` req/day, `13k` GB-s/day at fixed `128` MB, `5M` SQL rows read/day, `100k` SQL rows written/day, `5` GB storage, `100` classes, `900`s max alarm wall time, `60`s min alarm interval), fail-closed evaluators (`estimateDurableObjectGbSeconds()`, `estimateDurableObjectMilliGbSeconds()`, `evaluateDurableObjectDailyGuard()`, `evaluateDurableObjectStorageGuard()`, `canScheduleAlarm()`, `createDurableObjectBudgetExceededResponse()`), and atomic `spend_counters` reservation helpers for DO `SqlStorage` (`reserveDurableObjectSqlBudget()`, `getDurableObjectSqlUsage()`) and D1 (`reserveDurableObjectD1Budget()`).
+
 ## [0.1.2] - 2026-12-28
 
 First npmjs.org OIDC Trusted Publishing release of `@colorado-startups/cloudflare-free-tier-guard` (`CFG-11`). Existing git tags and GitHub Releases `v0.1.0` (`a533fc6`) and `v0.1.1` (`e0114b8`) remain immutable for existing tarball consumers.

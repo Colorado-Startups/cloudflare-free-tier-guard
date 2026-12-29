@@ -59,6 +59,40 @@ interface R2Bucket {
   delete(keys: string | string[]): Promise<void>;
 }
 
+interface SqlStorageCursor<T = Record<string, unknown>> {
+  readonly rowsRead: number;
+  readonly rowsWritten: number;
+  readonly columnNames: string[];
+  toArray(): T[];
+}
+
+interface SqlStorage {
+  readonly databaseSize: number;
+  exec(query: string, ...bindings: unknown[]): SqlStorageCursor;
+}
+
+interface DurableObjectStorage {
+  readonly sql: SqlStorage;
+  transactionSync<T>(closure: () => T): T;
+}
+
+interface DurableObjectState {
+  readonly storage: DurableObjectStorage;
+}
+
+interface DurableObjectId {
+  toString(): string;
+}
+
+interface DurableObjectStub {
+  fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
+}
+
+interface DurableObjectNamespace {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId): DurableObjectStub;
+}
+
 declare module "cloudflare:test" {
   export const SELF: {
     fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;

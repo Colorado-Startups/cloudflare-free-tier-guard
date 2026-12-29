@@ -25,6 +25,10 @@
       "types": "./dist/packages/backup/index.d.ts",
       "default": "./dist/packages/backup/index.js"
     },
+    "./durable-objects": {
+      "types": "./dist/packages/durable-objects/index.d.ts",
+      "default": "./dist/packages/durable-objects/index.js"
+    },
     "./edge": {
       "types": "./dist/packages/edge/index.d.ts",
       "default": "./dist/packages/edge/index.js"
