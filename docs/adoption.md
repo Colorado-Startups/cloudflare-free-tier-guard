@@ -65,14 +65,33 @@ Apply `RESEND_GUARD_MIGRATION_SQL` to D1 for standalone slot-only mode, and keep
 
 ```ts
 import {
+  deleteResendMemberContact,
+  getResendCapacitySnapshot,
+  seedResendInventory,
   sendResendEmail,
   syncSlotResendContactGuarded,
 } from "@colorado-startups/cloudflare-free-tier-guard/resend";
+
+// One-time / periodic reconciliation: seed existing remote contacts into the
+// hash-only capacity ledger without overwriting active reserving leases (CFG-12).
+await seedResendInventory(env.DB, env, { slotMode: "standalone" });
+
+// Inspect current contact headroom before accepting new signups.
+const capacity = await getResendCapacitySnapshot(env.DB, { slotMode: "standalone" });
+console.log({ used: capacity.trackedSlots, remaining: capacity.remainingBeforeCap });
 
 // Marketing contact sync: enforces 950 cap, 60s lease, and SHA-256 suppression ledger.
 await syncSlotResendContactGuarded(
   env.DB,
   env, // { RESEND_API_KEY, RESEND_AUDIENCE_ID }
+  { email: "founder@example.org" },
+  { slotMode: "standalone" },
+);
+
+// Verified deletion: releases the capacity slot only after Resend confirms deletion.
+await deleteResendMemberContact(
+  env.DB,
+  env,
   { email: "founder@example.org" },
   { slotMode: "standalone" },
 );

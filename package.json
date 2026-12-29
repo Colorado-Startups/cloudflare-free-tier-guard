@@ -1,7 +1,7 @@
 {
   "name": "@colorado-startups/cloudflare-free-tier-guard",
-  "version": "0.1.2",
-  "description": "Zero-dollar Cloudflare Free Tier guardrails for startups: atomic D1 Workers AI Neuron caps, Resend 950-contact cap and suppression sync, automated D1+R2 backup and restore drills, and hardened MCP/A2A Workers.",
+  "version": "0.2.0",
+  "description": "Zero-dollar Cloudflare Free Tier guardrails for startups: Workers AI Neuron caps, Resend 950-contact guard, D1+R2 backup drills, Durable Objects, Artifacts, KV/D1/Workflows/Cron guards, budget telemetry, and hardened MCP/A2A/link Workers.",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
