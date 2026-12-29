@@ -28,5 +28,19 @@
       "binding": "SCRATCH_BUCKET",
       "bucket_name": "cloudflare-free-tier-guard-test-scratch"
     }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GUARD_DO",
+        "class_name": "GuardTestDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["GuardTestDurableObject"]
+    }
   ]
 }

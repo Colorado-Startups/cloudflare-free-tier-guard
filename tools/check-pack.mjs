@@ -44,6 +44,7 @@ const EXPECTED_EXPORTS = [
   "./workers-ai",
   "./resend",
   "./backup",
+  "./durable-objects",
   "./edge",
 ];
 
@@ -266,7 +267,7 @@ function main() {
     const installedPkgRoot = join(consumerDir, "node_modules", ...pkg.name.split("/"));
     assertRuntimePurity(installedPkgRoot);
 
-    // Runtime ESM import smoke test across all 6 package.json exports.
+    // Runtime ESM import smoke test across all 7 package.json exports.
     const runtimeSmoke = `
 import assert from "node:assert/strict";
 import {
@@ -308,6 +309,20 @@ import {
   runRestore,
   verifyBackupConsistency,
 } from "@colorado-startups/cloudflare-free-tier-guard/backup";
+import {
+  DURABLE_OBJECT_DEFAULT_MEMORY_MB,
+  DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS,
+  canScheduleAlarm,
+  createDurableObjectBudgetExceededResponse,
+  ensureDurableObjectSpendCountersTable,
+  estimateDurableObjectGbSeconds,
+  estimateDurableObjectMilliGbSeconds,
+  evaluateDurableObjectDailyGuard,
+  evaluateDurableObjectStorageGuard,
+  getDurableObjectSqlUsage,
+  reserveDurableObjectD1Budget,
+  reserveDurableObjectSqlBudget,
+} from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
 import {
   HibernatingLinkRelay,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -353,6 +368,19 @@ assert.equal(typeof createBackupWorkflowStepAdapter, "function");
 assert.equal(typeof verifyBackupConsistency, "function");
 assert.equal(typeof readSequences, "function");
 
+assert.equal(DURABLE_OBJECT_DEFAULT_MEMORY_MB, 128);
+assert.equal(DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS, 60_000);
+assert.equal(typeof estimateDurableObjectGbSeconds, "function");
+assert.equal(typeof estimateDurableObjectMilliGbSeconds, "function");
+assert.equal(typeof evaluateDurableObjectDailyGuard, "function");
+assert.equal(typeof evaluateDurableObjectStorageGuard, "function");
+assert.equal(typeof canScheduleAlarm, "function");
+assert.equal(typeof createDurableObjectBudgetExceededResponse, "function");
+assert.equal(typeof ensureDurableObjectSpendCountersTable, "function");
+assert.equal(typeof reserveDurableObjectSqlBudget, "function");
+assert.equal(typeof getDurableObjectSqlUsage, "function");
+assert.equal(typeof reserveDurableObjectD1Budget, "function");
+
 assert.equal(Array.isArray(SUPPORTED_PROTOCOL_VERSIONS), true);
 assert.equal(typeof createMcpWorkerHandler, "function");
 assert.equal(typeof buildServerCard, "function");
@@ -369,7 +397,7 @@ assert.equal(typeof readBoundedBody, "function");
       encoding: "utf8",
     });
 
-    // Strict TypeScript NodeNext and Bundler resolution checks across all 6 exports.
+    // Strict TypeScript NodeNext and Bundler resolution checks across all 7 exports.
     const typeSmokeSource = `
 import {
   CLOUDFLARE_FREE_TIER_LIMITS,
@@ -405,6 +433,16 @@ import {
   verifyBackupConsistency,
   type BackupPolicy,
 } from "@colorado-startups/cloudflare-free-tier-guard/backup";
+import {
+  canScheduleAlarm,
+  createDurableObjectBudgetExceededResponse,
+  estimateDurableObjectGbSeconds,
+  evaluateDurableObjectDailyGuard,
+  evaluateDurableObjectStorageGuard,
+  reserveDurableObjectD1Budget,
+  reserveDurableObjectSqlBudget,
+  type DurableObjectStorageLike,
+} from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
 import {
   HibernatingLinkRelay,
   buildAgentCard,
@@ -445,6 +483,14 @@ export type CheckTypes = {
   drill: typeof runDrill;
   restore: typeof runRestore;
   consistency: typeof verifyBackupConsistency;
+  doGbSeconds: typeof estimateDurableObjectGbSeconds;
+  doDaily: typeof evaluateDurableObjectDailyGuard;
+  doStorage: typeof evaluateDurableObjectStorageGuard;
+  doAlarm: typeof canScheduleAlarm;
+  doExceeded: typeof createDurableObjectBudgetExceededResponse;
+  doReserveSql: typeof reserveDurableObjectSqlBudget;
+  doReserveD1: typeof reserveDurableObjectD1Budget;
+  doStorageType: DurableObjectStorageLike;
   relayClass: typeof HibernatingLinkRelay;
   relayFactory: typeof createLinkRelay;
   agentCard: typeof buildAgentCard;
