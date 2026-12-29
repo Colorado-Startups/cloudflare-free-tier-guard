@@ -901,7 +901,6 @@ export function reserveDurableObjectSqlBudget(
       "reserveDurableObjectSqlBudget requires storage.transactionSync for atomic rollback on cap or post-write databaseSize breaches",
     );
   }
-  ensureDurableObjectSpendCountersTable(storage);
 
   const hasAnyMeter =
     req.requests > 0 ||
@@ -930,10 +929,11 @@ export function reserveDurableObjectSqlBudget(
     : 0;
 
   const runAttempt = (): DurableObjectSqlUsage => {
-    const current = readSnapshotFromSql(storage.sql, req.period);
-
+    // Check pre-flight storage + ledger page headroom BEFORE DDL or counter reads so
+    // cold near-cap DOs never create spend_counters or trigger billed SQLite writes.
+    const preWriteDbSize = readDatabaseSizeBytes(storage.sql);
     const baseObjectProjectedBytes = assertSafeSum(
-      current.databaseSizeBytes ?? 0,
+      preWriteDbSize ?? 0,
       req.requestedStorageBytes,
       "databaseSizeBytes + requestedStorageBytes",
     );
@@ -942,18 +942,28 @@ export function reserveDurableObjectSqlBudget(
       ledgerHeadroomBytes,
       "databaseSizeBytes + requestedStorageBytes + ledgerPageHeadroomBytes",
     );
-    if (preWriteObjectProjectedBytes > perObjectStorageBytesCap) {
-      throw new SqlBudgetAbort("storage_bytes", current);
-    }
     if (
+      preWriteObjectProjectedBytes > perObjectStorageBytesCap ||
       assertSafeSum(
         otherObjectsStoredBytes,
         preWriteObjectProjectedBytes,
         "accountStoredBytes + requestedStorageBytes + ledgerPageHeadroomBytes",
       ) > req.storageBytesCap
     ) {
-      throw new SqlBudgetAbort("storage_bytes", current);
+      throw new SqlBudgetAbort("storage_bytes", {
+        period: req.period,
+        requests: 0,
+        gbSecondsMilli: 0,
+        gbSeconds: 0,
+        sqlRowsRead: 0,
+        sqlRowsWritten: 0,
+        alarms: 0,
+        databaseSizeBytes: preWriteDbSize,
+      });
     }
+
+    ensureDurableObjectSpendCountersTable(storage);
+    const current = readSnapshotFromSql(storage.sql, req.period);
 
     // Validate uncapped alarms overflow before any counter mutation.
     assertSafeSum(current.alarms, req.alarms, "alarms");
@@ -1012,7 +1022,7 @@ export function reserveDurableObjectSqlBudget(
       }
     }
 
-    // Write only after all checks pass (and inside transactionSync when available).
+    // Write only after all checks pass inside storage.transactionSync.
     const nextRequests =
       req.requests > 0
         ? upsertSqlCounter(

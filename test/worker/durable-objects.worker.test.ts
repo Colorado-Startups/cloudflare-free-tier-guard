@@ -192,4 +192,28 @@ describe("Durable Objects free-tier guard in workerd", () => {
     expect(usageAfter.requests).toBe(1);
     expect(usageAfter.sqlRowsWritten).toBe(expectedWrites);
   });
+
+  it("denies cold DO reservation below ledger headroom without creating spend_counters pages", async () => {
+    const coldRes = await SELF.fetch("https://example.test/do/reserve?name=cfg7-cold-headroom", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requests: 1,
+        perObjectStorageBytesCap: 4_096, // below 8,192-byte pre-flight ledger headroom
+        caps: {
+          requestsPerDay: 5,
+          sqlRowsWrittenPerDay: 100,
+          alarmsPerDay: 2,
+        },
+        now: FIXED_NOW.toISOString(),
+      }),
+    });
+    expect(coldRes.status).toBe(429);
+    const coldBody = (await coldRes.json()) as DurableObjectSqlReservationResult;
+    expect(coldBody.allowed).toBe(false);
+    expect(coldBody.breachedMetric).toBe("storage_bytes");
+    expect(coldBody.used.requests).toBe(0);
+    // A cold SQLite DO starts with 1 header page (4,096 B); zero extra ledger/index pages allocated.
+    expect(coldBody.used.databaseSizeBytes).toBeLessThanOrEqual(4_096);
+  });
 });

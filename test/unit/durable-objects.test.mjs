@@ -594,7 +594,8 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
   assert.equal(captured[0].values[2], 2);
   assert.equal(captured[0].values[3], Number.MAX_SAFE_INTEGER);
 
-  // Pre-flight ledger-page headroom check fails closed with zero INSERTs near storage cap.
+  // Pre-flight ledger-page headroom check fails closed with zero DDL/SELECT/INSERT near storage cap.
+  let headroomCreates = 0;
   let headroomInserts = 0;
   let headroomSelects = 0;
   const headroomStorage = {
@@ -602,7 +603,10 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
       databaseSize: 1_000,
       exec(query) {
         const trimmed = query.trim();
-        if (trimmed.startsWith("CREATE TABLE")) return { toArray: () => [] };
+        if (trimmed.startsWith("CREATE TABLE")) {
+          headroomCreates += 1;
+          return { toArray: () => [] };
+        }
         if (trimmed.startsWith("SELECT used")) {
           headroomSelects += 1;
           return { toArray: () => [] };
@@ -626,8 +630,9 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
   assert.equal(headroomDenied.allowed, false);
   assert.equal(headroomDenied.status, 429);
   assert.equal(headroomDenied.breachedMetric, "storage_bytes");
+  assert.equal(headroomCreates, 0);
   assert.equal(headroomInserts, 0);
-  assert.equal(headroomSelects, 5);
+  assert.equal(headroomSelects, 0);
 
   // Post-write databaseSize growth beyond pre-flight headroom (3 pages) rolls back the transaction.
   let selectCount = 0;
