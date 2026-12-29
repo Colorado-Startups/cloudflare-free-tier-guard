@@ -95,7 +95,7 @@ See [`docs/adoption.md`](docs/adoption.md) for copy-paste recipes covering Worke
 | `CFG-7` | SQLite Durable Object alarm, row, and storage free-tier guard | Done ([#51](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/51), [#56](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/56)) |
 | `CFG-8` | Extract hibernating Durable Object WebSocket `/link` relay (`./link`) | Done ([#58](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/58)) |
 | `CFG-9` | Workers KV, D1 row/size, Cron Trigger, and Workflows free-tier guards | Done ([#59](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/59), [#61](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/61)) |
-| `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Done (this PR) |
+| `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Done ([#64](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/64)) |
 | `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | In progress ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49) merged; awaiting npmjs.org OIDC bootstrap for `0.1.2`) |
 | `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Done ([#52](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/52), [#60](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/60)) |
 
