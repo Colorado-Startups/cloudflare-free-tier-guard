@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS resend_contact_slots (
   claim_token TEXT,
   claim_expires_at TEXT,
   member_id TEXT,
+  remote_observed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -36,6 +37,15 @@ ALTER TABLE resend_contact_slots ADD COLUMN member_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_resend_contact_slots_member_id
   ON resend_contact_slots(member_id);
+`.trim();
+
+/**
+ * ALTER statement for upgrading an existing \`resend_contact_slots\` ledger
+ * table (from earlier CFG-12 migrations) to track monotonic remote inventory
+ * observation timestamps separately from reservation lease ownership.
+ */
+export const RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL = `
+ALTER TABLE resend_contact_slots ADD COLUMN remote_observed_at TEXT;
 `.trim();
 
 export const EMAIL_SUPPRESSIONS_MIGRATION_SQL = `

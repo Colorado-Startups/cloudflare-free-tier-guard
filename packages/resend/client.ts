@@ -69,6 +69,12 @@ export interface DeleteResendContactResult {
   readonly status: number | null;
 }
 
+export interface ResendContactExistsResult {
+  readonly outcome: ResendOutcome | "skipped";
+  readonly exists: boolean | null;
+  readonly status: number | null;
+}
+
 const encoder = new TextEncoder();
 
 export function resendStatusOutcome(status: number): ResendOutcome {
@@ -445,6 +451,38 @@ export async function deleteResendContactVerified(
     return { outcome: resendStatusOutcome(res.status), confirmedDeleted: false, status: res.status };
   } catch {
     return { outcome: "delivery", confirmedDeleted: false, status: null };
+  }
+}
+
+export async function checkResendContactExists(
+  apiKey: string | undefined,
+  email: string,
+  options: ResendClientOptions = {},
+): Promise<ResendContactExistsResult> {
+  if (!apiKey) {
+    return { outcome: "skipped", exists: null, status: null };
+  }
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const apiBase = stripTrailingSlash(options.apiBase ?? RESEND_API_BASE);
+  const timeoutMs = options.timeoutMs ?? RESEND_TIMEOUT_MS;
+  const userAgent = options.userAgent ?? RESEND_DEFAULT_USER_AGENT;
+  const target = normalizeContactEmail(email);
+
+  try {
+    const res = await fetchFn(`${apiBase}/contacts/${encodeURIComponent(target)}`, {
+      method: "GET",
+      headers: buildHeaders(apiKey, userAgent),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 404) {
+      return { outcome: "ok", exists: false, status: 404 };
+    }
+    if (res.status >= 200 && res.status < 300) {
+      return { outcome: "ok", exists: true, status: res.status };
+    }
+    return { outcome: resendStatusOutcome(res.status), exists: null, status: res.status };
+  } catch {
+    return { outcome: "delivery", exists: null, status: null };
   }
 }
 

@@ -8,6 +8,7 @@ import {
   RESEND_CLAIM_LEASE_MS,
   RESEND_FREE_CONTACT_CAP,
   addResendContact,
+  checkResendContactExists,
   deleteResendContactVerified,
   emailSha256Hex,
   listResendContacts,
@@ -166,6 +167,77 @@ const TRACKED_CAPACITY_SQL =
   "WHERE m.resend_synced = 1 " +
   "AND NOT EXISTS (SELECT 1 FROM resend_contact_slots s WHERE s.member_id = m.id))";
 
+async function releaseOwnedReservingSlot(
+  db: ResendD1DatabaseLike,
+  apiKey: string | undefined,
+  email: string,
+  emailHash: string,
+  claimToken: string,
+  nowIso: string,
+  opts: ResendClientOptions = {},
+): Promise<boolean> {
+  // Fast path: delete immediately with zero extra API calls when inventory
+  // never observed this contact remotely.
+  const fastDel = await db
+    .prepare(
+      "DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ? AND remote_observed_at IS NULL",
+    )
+    .bind(emailHash, claimToken)
+    .run();
+  if ((fastDel.meta?.changes ?? 0) > 0) {
+    return true;
+  }
+
+  const observed = await db
+    .prepare(
+      "SELECT remote_observed_at FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
+    )
+    .bind(emailHash, claimToken)
+    .first<{ remote_observed_at: string | null }>();
+  if (!observed || observed.remote_observed_at === null) {
+    return false;
+  }
+
+  const check = await checkResendContactExists(apiKey, email, opts);
+  if (check.exists === false) {
+    const confirmedDel = await db
+      .prepare(
+        "DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ? AND remote_observed_at = ?",
+      )
+      .bind(emailHash, claimToken, observed.remote_observed_at)
+      .run();
+    if ((confirmedDel.meta?.changes ?? 0) > 0) {
+      return true;
+    }
+    // Fall through fail-closed if a newer seed advanced remote_observed_at.
+  } else if (check.exists === true) {
+    await db
+      .prepare(
+        `UPDATE resend_contact_slots
+         SET status = 'synced',
+             claim_token = NULL,
+             claim_expires_at = NULL,
+             updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+         WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?`,
+      )
+      .bind(nowIso, nowIso, emailHash, claimToken)
+      .run();
+    return false;
+  }
+
+  await db
+    .prepare(
+      `UPDATE resend_contact_slots
+       SET claim_token = NULL,
+           claim_expires_at = NULL,
+           updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+       WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?`,
+    )
+    .bind(nowIso, nowIso, emailHash, claimToken)
+    .run();
+  return false;
+}
+
 async function upsertSyncedSlot(
   db: ResendD1DatabaseLike,
   emailHash: string,
@@ -261,15 +333,38 @@ export async function seedResendInventory(
   const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
 
   // Snapshot existing rows BEFORE listing Resend so rows created or promoted
-  // while pagination is in flight are never erroneously pruned.
+  // while pagination is in flight are never erroneously pruned or regressed.
   const preExistingRows = await db
-    .prepare("SELECT email_sha256, status, member_id, updated_at FROM resend_contact_slots")
-    .all<{ email_sha256: string; status: string; member_id: string | null; updated_at: string }>();
-  const preExisting = new Map<string, { status: string; memberId: string | null; updatedAt: string }>();
+    .prepare(
+      "SELECT email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at FROM resend_contact_slots",
+    )
+    .all<{
+      email_sha256: string;
+      status: string;
+      claim_token: string | null;
+      claim_expires_at: string | null;
+      member_id: string | null;
+      created_at: string;
+      updated_at: string;
+    }>();
+  const preExisting = new Map<
+    string,
+    {
+      status: string;
+      claimToken: string | null;
+      claimExpiresAt: string | null;
+      memberId: string | null;
+      createdAt: string;
+      updatedAt: string;
+    }
+  >();
   for (const row of preExistingRows.results ?? []) {
     preExisting.set(row.email_sha256, {
       status: row.status,
+      claimToken: row.claim_token,
+      claimExpiresAt: row.claim_expires_at,
       memberId: row.member_id,
+      createdAt: row.created_at,
       updatedAt: row.updated_at,
     });
   }
@@ -310,48 +405,130 @@ export async function seedResendInventory(
 
   const remoteHashes = new Set<string>();
   const slotStatements: ResendD1PreparedStatementLike[] = [];
+  const slotOpKinds: Array<"insert" | "update"> = [];
   const suppressionStatements: ResendD1PreparedStatementLike[] = [];
-  let slotsInserted = 0;
-  let slotsUpdated = 0;
 
   for (const contact of listed.contacts) {
     remoteHashes.add(contact.emailSha256);
     const matchedMemberId = memberByHash.get(contact.emailSha256)?.id ?? null;
     const prev = preExisting.get(contact.emailSha256);
     if (!prev) {
+      // Preserve any concurrent 'reserving' row ownership while always
+      // recording remote_observed_at and advancing updated_at monotonically.
       slotStatements.push(
         db
           .prepare(
             `INSERT INTO resend_contact_slots
-               (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at)
-             VALUES (?, 'synced', NULL, NULL, ?, ?, ?)
+               (email_sha256, status, claim_token, claim_expires_at, member_id, remote_observed_at, created_at, updated_at)
+             VALUES (?, 'synced', NULL, NULL, ?, ?, ?, ?)
              ON CONFLICT(email_sha256) DO UPDATE SET
-               status = 'synced',
-               claim_token = NULL,
-               claim_expires_at = NULL,
                member_id = COALESCE(excluded.member_id, resend_contact_slots.member_id),
-               updated_at = excluded.updated_at`,
+               remote_observed_at = CASE
+                 WHEN resend_contact_slots.remote_observed_at IS NULL
+                   OR resend_contact_slots.remote_observed_at < excluded.remote_observed_at
+                 THEN excluded.remote_observed_at
+                 ELSE resend_contact_slots.remote_observed_at
+               END,
+               updated_at = CASE
+                 WHEN resend_contact_slots.updated_at < excluded.updated_at THEN excluded.updated_at
+                 ELSE resend_contact_slots.updated_at
+               END`,
           )
-          .bind(contact.emailSha256, matchedMemberId, seedStartedAtIso, seedStartedAtIso),
+          .bind(
+            contact.emailSha256,
+            matchedMemberId,
+            seedStartedAtIso,
+            seedStartedAtIso,
+            seedStartedAtIso,
+          ),
       );
-      slotsInserted += 1;
-    } else {
-      // Always advance the observation watermark monotonically for every remote
-      // contact seen so an older concurrent prune cannot drop a live slot.
+      slotOpKinds.push("insert");
+    } else if (prev.status === "synced") {
+      // Never touch status, claim_token, or claim_expires_at so a
+      // deleted-and-replaced 'reserving' row keeps lease ownership while still
+      // recording remote_observed_at for fail-closed release checks.
       slotStatements.push(
         db
           .prepare(
             `UPDATE resend_contact_slots
-             SET status = 'synced',
-                 claim_token = NULL,
-                 claim_expires_at = NULL,
-                 member_id = COALESCE(?, member_id),
+             SET member_id = COALESCE(?, member_id),
+                 remote_observed_at = CASE
+                   WHEN remote_observed_at IS NULL OR remote_observed_at < ? THEN ?
+                   ELSE remote_observed_at
+                 END,
                  updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
              WHERE email_sha256 = ?`,
           )
-          .bind(matchedMemberId, seedStartedAtIso, seedStartedAtIso, contact.emailSha256),
+          .bind(
+            matchedMemberId,
+            seedStartedAtIso,
+            seedStartedAtIso,
+            seedStartedAtIso,
+            seedStartedAtIso,
+            contact.emailSha256,
+          ),
       );
-      slotsUpdated += 1;
+      slotOpKinds.push("update");
+    } else {
+      // Promote only the exact observed non-active 'reserving' slot version,
+      // while recording remote_observed_at and advancing updated_at
+      // monotonically without touching active or replacement leases.
+      slotStatements.push(
+        db
+          .prepare(
+            `UPDATE resend_contact_slots
+             SET status = CASE
+                   WHEN status = 'reserving'
+                     AND created_at = ?4
+                     AND updated_at = ?5
+                     AND claim_token IS ?6
+                     AND claim_expires_at IS ?7
+                     AND updated_at <= ?2
+                     AND (claim_expires_at IS NULL OR claim_expires_at <= ?2)
+                   THEN 'synced'
+                   ELSE status
+                 END,
+                 claim_token = CASE
+                   WHEN status = 'reserving'
+                     AND created_at = ?4
+                     AND updated_at = ?5
+                     AND claim_token IS ?6
+                     AND claim_expires_at IS ?7
+                     AND updated_at <= ?2
+                     AND (claim_expires_at IS NULL OR claim_expires_at <= ?2)
+                   THEN NULL
+                   ELSE claim_token
+                 END,
+                 claim_expires_at = CASE
+                   WHEN status = 'reserving'
+                     AND created_at = ?4
+                     AND updated_at = ?5
+                     AND claim_token IS ?6
+                     AND claim_expires_at IS ?7
+                     AND updated_at <= ?2
+                     AND (claim_expires_at IS NULL OR claim_expires_at <= ?2)
+                   THEN NULL
+                   ELSE claim_expires_at
+                 END,
+                 member_id = COALESCE(?1, member_id),
+                 remote_observed_at = CASE
+                   WHEN remote_observed_at IS NULL OR remote_observed_at < ?2 THEN ?2
+                   ELSE remote_observed_at
+                 END,
+                 updated_at = CASE WHEN updated_at < ?2 THEN ?2 ELSE updated_at END
+             WHERE email_sha256 = ?3`,
+          )
+          .bind(
+            matchedMemberId,
+            seedStartedAtIso,
+            contact.emailSha256,
+            prev.createdAt,
+            prev.updatedAt,
+            prev.claimToken,
+            prev.claimExpiresAt,
+          ),
+      );
+      slotOpKinds.push("update");
     }
 
     if (contact.unsubscribed && recordUnsubscribed) {
@@ -366,7 +543,15 @@ export async function seedResendInventory(
     }
   }
 
-  await runStatementsBatched(db, slotStatements);
+  const slotResults = await runStatementsBatched(db, slotStatements);
+  let slotsInserted = 0;
+  let slotsUpdated = 0;
+  for (let i = 0; i < slotResults.length; i += 1) {
+    if ((slotResults[i]?.meta?.changes ?? 0) > 0) {
+      if (slotOpKinds[i] === "insert") slotsInserted += 1;
+      else slotsUpdated += 1;
+    }
+  }
   const supResults = await runStatementsBatched(db, suppressionStatements);
   let suppressionsRecorded = 0;
   for (const supRes of supResults) {
@@ -833,12 +1018,15 @@ export async function syncResendContactGuarded(
 
   const releaseLedgerLeaseIfOwned = async (): Promise<void> => {
     if (!ownsLedgerLease || !heldClaimToken) return;
-    await db
-      .prepare(
-        "DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
-      )
-      .bind(emailHash, heldClaimToken)
-      .run();
+    await releaseOwnedReservingSlot(
+      db,
+      env.RESEND_API_KEY,
+      normalizedInput,
+      emailHash,
+      heldClaimToken,
+      nowIso,
+      opts,
+    );
     ownsLedgerLease = false;
   };
 
@@ -1534,10 +1722,7 @@ export async function syncSlotResendContactGuarded(
     if (res.outcome !== "ok") {
       const definitiveFailure = ownsNewSlot && (res.outcome === "invalid" || res.outcome === "unavailable");
       if (definitiveFailure) {
-        await db
-          .prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?")
-          .bind(emailHash, claimToken)
-          .run();
+        await releaseOwnedReservingSlot(db, apiKey, normalized, emailHash, claimToken, nowIso, opts);
       } else {
         // Keep the slot row so capacity remains reserved on uncertain delivery
         // errors or reclaimed leases; only release lease ownership.

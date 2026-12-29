@@ -6,6 +6,7 @@ import {
   RESEND_CLAIM_LEASE_MS,
   RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL,
   RESEND_CONTACT_SLOTS_MIGRATION_SQL,
+  RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL,
   RESEND_FREE_CONTACT_CAP,
   RESEND_GUARD_MIGRATION_SQL,
   RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL,
@@ -13,6 +14,7 @@ import {
   RESEND_MEMBER_SYNC_SCHEMA_SQL,
   addResendContact,
   buildRawPlainTextEmail,
+  checkResendContactExists,
   deleteResendContactVerified,
   deleteResendEmail,
   emailSha256Hex,
@@ -34,10 +36,14 @@ test("constants and SQL migrations match free-tier Resend contract", () => {
   assert.ok(!EMAIL_SUPPRESSIONS_MIGRATION_SQL.includes("REFERENCES community_members"));
   assert.ok(RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("claim_expires_at"));
   assert.ok(RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("member_id TEXT"));
+  assert.ok(RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("remote_observed_at TEXT"));
   assert.ok(!RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("REFERENCES community_members"));
   assert.ok(RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL.includes("ADD COLUMN member_id TEXT"));
+  assert.ok(!RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL.includes("remote_observed_at"));
+  assert.ok(RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL.includes("ADD COLUMN remote_observed_at TEXT"));
   assert.ok(RESEND_GUARD_MIGRATION_SQL.includes("email_suppressions"));
   assert.ok(RESEND_GUARD_MIGRATION_SQL.includes("resend_contact_slots"));
+  assert.ok(RESEND_GUARD_MIGRATION_SQL.includes("remote_observed_at TEXT"));
   assert.ok(RESEND_MEMBER_SYNC_SCHEMA_SQL.includes("resend_slot_owner"));
   assert.ok(RESEND_MEMBER_SYNC_SCHEMA_SQL.includes("email_normalized"));
   assert.ok(RESEND_MEMBER_SYNC_SCHEMA_SQL.includes("trg_community_members_email_changed"));
@@ -368,5 +374,53 @@ test("deleteResendContactVerified confirms true deletes and fails closed on dele
       fetchImpl: async () => new Response("{}", { status: 403 }),
     }),
     { outcome: "unavailable", confirmedDeleted: false, status: 403 },
+  );
+});
+
+test("checkResendContactExists reports 2xx as true, 404 as false, errors as null, and skips without key", async () => {
+  assert.deepEqual(await checkResendContactExists(undefined, "a@example.org"), {
+    outcome: "skipped",
+    exists: null,
+    status: null,
+  });
+  let seenMethod = "";
+  let seenUrl = "";
+  assert.deepEqual(
+    await checkResendContactExists("rk_test", "Alice@Example.ORG", {
+      fetchImpl: async (url, init) => {
+        seenUrl = String(url);
+        seenMethod = init?.method ?? "";
+        return new Response(JSON.stringify({ id: "ct_1" }), { status: 200 });
+      },
+    }),
+    { outcome: "ok", exists: true, status: 200 },
+  );
+  assert.equal(seenMethod, "GET");
+  assert.equal(seenUrl, "https://api.resend.com/contacts/alice%40example.org");
+  assert.deepEqual(
+    await checkResendContactExists("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(null, { status: 404 }),
+    }),
+    { outcome: "ok", exists: false, status: 404 },
+  );
+  assert.deepEqual(
+    await checkResendContactExists("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response("{}", { status: 401 }),
+    }),
+    { outcome: "unavailable", exists: null, status: 401 },
+  );
+  assert.deepEqual(
+    await checkResendContactExists("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response("{}", { status: 500 }),
+    }),
+    { outcome: "delivery", exists: null, status: 500 },
+  );
+  assert.deepEqual(
+    await checkResendContactExists("rk_test", "a@example.org", {
+      fetchImpl: async () => {
+        throw new Error("network down");
+      },
+    }),
+    { outcome: "delivery", exists: null, status: null },
   );
 });
