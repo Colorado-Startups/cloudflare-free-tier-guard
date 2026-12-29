@@ -30,7 +30,7 @@
 
 ## Roadmap (Board #57)
 
-- Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`), `CFG-6` (Artifacts guard), `CFG-7` (`#51`), `CFG-12` (`#52`)
+- Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`), `CFG-6` (`#57`), `CFG-7` (`#51`), `CFG-12` (`#52`)
 - Todo: `CFG-8` (standalone `./link` relay), `CFG-9` (KV/D1/Cron/Workflows guards), `CFG-10` (unified headroom snapshot and alerts)
 - In progress: `CFG-11` (`#49` merged; awaiting npmjs.org OIDC bootstrap for `0.1.2`)
 
