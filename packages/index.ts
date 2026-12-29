@@ -4,6 +4,7 @@ export * from "./workers-ai/index.js";
 export * from "./resend/index.js";
 export * from "./backup/index.js";
 export * from "./durable-objects/index.js";
+export * from "./artifacts/index.js";
 export {
   AGENT_CARD_MEDIA_TYPE,
   AGENT_CARD_PATH,

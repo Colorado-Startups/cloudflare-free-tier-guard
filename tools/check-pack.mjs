@@ -45,6 +45,7 @@ const EXPECTED_EXPORTS = [
   "./resend",
   "./backup",
   "./durable-objects",
+  "./artifacts",
   "./edge",
 ];
 
@@ -267,7 +268,7 @@ function main() {
     const installedPkgRoot = join(consumerDir, "node_modules", ...pkg.name.split("/"));
     assertRuntimePurity(installedPkgRoot);
 
-    // Runtime ESM import smoke test across all 7 package.json exports.
+    // Runtime ESM import smoke test across all 8 package.json exports.
     const runtimeSmoke = `
 import assert from "node:assert/strict";
 import {
@@ -323,6 +324,18 @@ import {
   reserveDurableObjectD1Budget,
   reserveDurableObjectSqlBudget,
 } from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
+import {
+  ARTIFACTS_FREE_TIER_LIMITS,
+  ARTIFACTS_SPEND_COUNTERS_MIGRATION_SQL,
+  ARTIFACTS_SPEND_METERS,
+  breakdownArtifactsBilledOps,
+  calculateArtifactsBilledOps,
+  createArtifactsBudgetExceededResponse,
+  evaluateArtifactsBudget,
+  getArtifactsD1OpsUsed,
+  reserveArtifactsD1Ops,
+  validateArtifactsIdentifier,
+} from "@colorado-startups/cloudflare-free-tier-guard/artifacts";
 import {
   HibernatingLinkRelay,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -381,6 +394,29 @@ assert.equal(typeof reserveDurableObjectSqlBudget, "function");
 assert.equal(typeof getDurableObjectSqlUsage, "function");
 assert.equal(typeof reserveDurableObjectD1Budget, "function");
 
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.opsPerDayLimit, 1_000);
+assert.equal(ARTIFACTS_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.artifacts);
+assert.equal(ARTIFACTS_SPEND_METERS.dailyOps, "artifacts_ops");
+assert.equal(typeof ARTIFACTS_SPEND_COUNTERS_MIGRATION_SQL, "string");
+assert.equal(typeof breakdownArtifactsBilledOps, "function");
+assert.equal(calculateArtifactsBilledOps({ standardOps: 1, contentReads: 101, tokenOps: 6 }), 5);
+assert.equal(validateArtifactsIdentifier("default", "namespace").valid, true);
+assert.equal(
+  evaluateArtifactsBudget({ usedOps: 0, requestedOps: 1, repoBytes: 0, accountBytes: 0 }).allowed,
+  true,
+);
+assert.equal(
+  createArtifactsBudgetExceededResponse({
+    allowed: false,
+    status: 429,
+    breachedMetric: "ops_per_day",
+    retryAfterSeconds: 60,
+  }).status,
+  429,
+);
+assert.equal(typeof reserveArtifactsD1Ops, "function");
+assert.equal(typeof getArtifactsD1OpsUsed, "function");
+
 assert.equal(Array.isArray(SUPPORTED_PROTOCOL_VERSIONS), true);
 assert.equal(typeof createMcpWorkerHandler, "function");
 assert.equal(typeof buildServerCard, "function");
@@ -397,7 +433,7 @@ assert.equal(typeof readBoundedBody, "function");
       encoding: "utf8",
     });
 
-    // Strict TypeScript NodeNext and Bundler resolution checks across all 7 exports.
+    // Strict TypeScript NodeNext and Bundler resolution checks across all 8 exports.
     const typeSmokeSource = `
 import {
   CLOUDFLARE_FREE_TIER_LIMITS,
@@ -443,6 +479,17 @@ import {
   reserveDurableObjectSqlBudget,
   type DurableObjectStorageLike,
 } from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
+import {
+  breakdownArtifactsBilledOps,
+  calculateArtifactsBilledOps,
+  createArtifactsBudgetExceededResponse,
+  evaluateArtifactsBudget,
+  getArtifactsD1OpsUsed,
+  reserveArtifactsD1Ops,
+  validateArtifactsIdentifier,
+  type ArtifactsBudgetResult,
+  type ArtifactsD1OpsReservationResult,
+} from "@colorado-startups/cloudflare-free-tier-guard/artifacts";
 import {
   HibernatingLinkRelay,
   buildAgentCard,
@@ -491,6 +538,15 @@ export type CheckTypes = {
   doReserveSql: typeof reserveDurableObjectSqlBudget;
   doReserveD1: typeof reserveDurableObjectD1Budget;
   doStorageType: DurableObjectStorageLike;
+  artifactsBreakdown: typeof breakdownArtifactsBilledOps;
+  artifactsCalc: typeof calculateArtifactsBilledOps;
+  artifactsExceeded: typeof createArtifactsBudgetExceededResponse;
+  artifactsEval: typeof evaluateArtifactsBudget;
+  artifactsResult: ArtifactsBudgetResult;
+  artifactsUsed: typeof getArtifactsD1OpsUsed;
+  artifactsReserve: typeof reserveArtifactsD1Ops;
+  artifactsReserveResult: ArtifactsD1OpsReservationResult;
+  artifactsId: typeof validateArtifactsIdentifier;
   relayClass: typeof HibernatingLinkRelay;
   relayFactory: typeof createLinkRelay;
   agentCard: typeof buildAgentCard;
