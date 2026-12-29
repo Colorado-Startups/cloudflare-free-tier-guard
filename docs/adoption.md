@@ -18,6 +18,7 @@ npm install @colorado-startups/cloudflare-free-tier-guard
 | `@colorado-startups/cloudflare-free-tier-guard/resend` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppressions, RFC 5322 MIME builder |
 | `@colorado-startups/cloudflare-free-tier-guard/backup` | Configurable D1 + R2 backup Workflow, pre-write R2 caps, SHA-256 scratch restore drills |
 | `@colorado-startups/cloudflare-free-tier-guard/durable-objects` | SQLite Durable Object daily, storage, class, alarm cadence, and atomic `spend_counters` guards |
+| `@colorado-startups/cloudflare-free-tier-guard/link` | Standalone hibernating Durable Object WebSocket `/link` relay decoupled from auth via injected hooks |
 | `@colorado-startups/cloudflare-free-tier-guard/edge` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A `agent-card.json`, MCP Apps, `/link` relay |
 
 ## 1. Workers AI + Atomic D1 Neuron Cap
@@ -180,6 +181,50 @@ export function guardAlarmAndRequest(storage: DurableObjectStorageLike): Respons
     return createDurableObjectBudgetExceededResponse(reservation);
   }
   return null;
+}
+```
+
+## 6. Hibernating Durable Object WebSocket `/link` Relay
+
+```ts
+import {
+  createHibernatingLinkRelay,
+  type HibernatingLinkRelayInstance,
+} from "@colorado-startups/cloudflare-free-tier-guard/link";
+
+export class LinkRelayDO {
+  private readonly relay: HibernatingLinkRelayInstance;
+
+  constructor(ctx: DurableObjectState, env: { EXPECTED_TOKEN: string }) {
+    this.relay = createHibernatingLinkRelay(ctx, env, {
+      authorizeRequest: (req, currentEnv) =>
+        req.headers.get("authorization") === `Bearer ${currentEnv.EXPECTED_TOKEN}`
+          ? { ok: true }
+          : {
+              ok: false,
+              status: 401,
+              error: "Unauthorized",
+              headers: { "WWW-Authenticate": 'Bearer realm="mcp"' },
+            },
+      verifyLinkHandshake: ({ frame }) => frame.token === env.EXPECTED_TOKEN,
+      budgetGuard: {
+        storage: ctx.storage,
+        perObjectStorageBytesCap: 45_000_000,
+      },
+    });
+  }
+
+  fetch(request: Request) {
+    return this.relay.fetch(request);
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    return this.relay.webSocketMessage(ws, message);
+  }
+
+  webSocketClose(ws: WebSocket) {
+    this.relay.webSocketClose(ws);
+  }
 }
 ```
 

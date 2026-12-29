@@ -29,6 +29,10 @@
       "types": "./dist/packages/durable-objects/index.d.ts",
       "default": "./dist/packages/durable-objects/index.js"
     },
+    "./link": {
+      "types": "./dist/packages/link/index.d.ts",
+      "default": "./dist/packages/link/index.js"
+    },
     "./edge": {
       "types": "./dist/packages/edge/index.d.ts",
       "default": "./dist/packages/edge/index.js"

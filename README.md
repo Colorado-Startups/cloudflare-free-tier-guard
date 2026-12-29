@@ -19,9 +19,9 @@ flowchart LR
 | R2 Storage | `10` GB storage, `1M` Class A / month | `9` GB safe cap, `100k` Class A safe cap, SHA-256 restore drill | `CFG-4` |
 | Resend Contacts | `1,000` contacts max | `950` safe cap, `60`s expiring leases, SHA-256 suppression ledger | `CFG-3` |
 | Durable Objects (SQLite) | `100k` req/day, `13k` GB-s/day, `5M` reads/day, `100k` writes/day, `5` GB, `100` classes | `90%` safe caps, `15`-min alarm ceiling, `60`s min interval, atomic `spend_counters` | `CFG-7` |
-| MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, hibernating WS relay | `CFG-5` |
+| MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, standalone hibernating WS relay | `CFG-5`, `CFG-8` |
 
-## What Ships Now (`CFG-1`, `CFG-2`, `CFG-3`, `CFG-4`, `CFG-5`, `CFG-7`, `CFG-12`, `CFG-11` repo pipeline)
+## What Ships Now (`CFG-1`, `CFG-2`, `CFG-3`, `CFG-4`, `CFG-5`, `CFG-7`, `CFG-8`, `CFG-12`, `CFG-11` repo pipeline)
 
 | Export / File | Purpose |
 | --- | --- |
@@ -38,6 +38,7 @@ flowchart LR
 | `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `backfillMemberNormalizedEmails()`, `seedResendInventory()`, `deleteResendMemberContact()`, `getResendCapacitySnapshot()`, `listResendContacts()`, `deleteResendContactVerified()`, `recordEmailSuppression()`, `buildRawPlainTextEmail()` | Lease-guarded `950`-contact D1 sync (retaining capacity on uncertain timeouts, expired leases, and member deletions), standalone slot-only mode (`slotMode: "auto" \| "standalone" \| "shared"`) when only `RESEND_GUARD_MIGRATION_SQL` is applied, remote-contact inventory seeding (`seedResendInventory`), verified delete gating (`deleteResendContactVerified`), Unicode-normalized `email_normalized` matching with invalidation trigger and cursor-paginated / bounded inline backfill (`RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL`), deterministic Unicode collision precedence, slotless suppression enforcement, confirmed unsubscribe reconciliation, append-only SHA-256 suppression ledger, SQL migrations, and zero-dep RFC 5322 MIME builder with strict addr-spec and non-empty RFC 2047 validation (`./resend`) |
 | `runBackup()`, `runDrill()`, `runRestore()`, `pruneRuns()`, `backupConfigProblems()`, `createBackupWorkflowStepAdapter()`, `verifyBackupConsistency()`, `readSequences()`, `restoreSequences()`, `diffSequences()` | Configurable D1 + R2 Cloudflare Workflow backup engine (pre-write `9` GB / `100k` Class A guards across blobs, manifests, schema, row pages, and summary), true SQLite rowid paging, pre-load standalone unique indexes, atomic SCC staging for self-referencing/cyclic FKs, external-content FTS5 `'rebuild'`/`'integrity-check'`, `sqlite_sequence` high-water mark capture/restore/drill verification (`mismatchedSequences`), streaming PK/FK/sequence snapshot consistency checks, immutable object copying, and zero-egress SHA-256 scratch-bucket restore drills returning counts and hashes only (`./backup`) |
 | `evaluateDurableObjectDailyGuard()`, `evaluateDurableObjectStorageGuard()`, `canScheduleAlarm()`, `reserveDurableObjectSqlBudget()`, `reserveDurableObjectD1Budget()` | Fail-closed SQLite Durable Object daily (`90%` safe caps for requests, `128` MB GB-s, SQL rows read/written), storage (`4.5` GB / `90` classes), alarm cadence (`15`-min wall time, `60`s anti-storm), and atomic `spend_counters` guards (`./durable-objects`) |
+| `DEFAULT_LINK_LIMITS`, `createHibernatingLinkRelay()`, `HibernatingLinkRelayController`, `parseLinkFrame()`, `validateLinkClientFrame()`, `filterRelayHeaders()`, `createLinkJsonRpcErrorResponse()` | Standalone transport-only hibernating Durable Object WebSocket `/link` relay with injected auth hooks, `512` KB body cap, bounded queues, per-IP flood caps, `ping`/`pong` keepalive, and `CFG-7` budget integration (`./link`) |
 | `createMcpWorkerHandler()`, `createServerCardHandler()`, `createAgentCardHandler()`, `buildMcpAppCardHtml()`, `HibernatingLinkRelay` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay without OAuth/token issuance (`./edge`) |
 | `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
 
@@ -85,7 +86,7 @@ See [`docs/adoption.md`](docs/adoption.md) for copy-paste recipes covering Worke
 | `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Done ([#22](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/22)) |
 | `CFG-6` | Cloudflare Artifacts free-tier guard (`1,000` ops/day, `100` MB / `32` MB caps) | Todo |
 | `CFG-7` | SQLite Durable Object alarm, row, and storage free-tier guard | Done ([#51](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/51)) |
-| `CFG-8` | Extract hibernating Durable Object WebSocket `/link` relay (`./link`) | Todo |
+| `CFG-8` | Extract hibernating Durable Object WebSocket `/link` relay (`./link`) | Done (this PR) |
 | `CFG-9` | Workers KV, D1 row/size, Cron Trigger, and Workflows free-tier guards | Todo |
 | `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Todo |
 | `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | In progress ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49) merged; awaiting npmjs.org OIDC bootstrap for `0.1.2`) |

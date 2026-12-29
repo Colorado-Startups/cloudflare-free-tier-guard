@@ -45,6 +45,7 @@ const EXPECTED_EXPORTS = [
   "./resend",
   "./backup",
   "./durable-objects",
+  "./link",
   "./edge",
 ];
 
@@ -324,6 +325,18 @@ import {
   reserveDurableObjectSqlBudget,
 } from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
 import {
+  DEFAULT_LINK_LIMITS,
+  HibernatingLinkRelayController,
+  createHibernatingLinkRelay,
+  createLinkJsonRpcErrorResponse,
+  filterRelayHeaders,
+  normalizeLinkLimits,
+  parseLinkFrame,
+  signLinkNonce,
+  validateLinkClientFrame,
+  verifyLinkNonce,
+} from "@colorado-startups/cloudflare-free-tier-guard/link";
+import {
   HibernatingLinkRelay,
   SUPPORTED_PROTOCOL_VERSIONS,
   buildAgentCard,
@@ -390,6 +403,17 @@ assert.equal(typeof HibernatingLinkRelay, "function");
 assert.equal(typeof createLinkRelay, "function");
 assert.equal(typeof checkOriginAndCsrf, "function");
 assert.equal(typeof readBoundedBody, "function");
+
+assert.equal(DEFAULT_LINK_LIMITS.maxBodyBytes, 512 * 1024);
+assert.equal(typeof HibernatingLinkRelayController, "function");
+assert.equal(typeof createHibernatingLinkRelay, "function");
+assert.equal(typeof createLinkJsonRpcErrorResponse, "function");
+assert.equal(typeof filterRelayHeaders, "function");
+assert.equal(typeof normalizeLinkLimits, "function");
+assert.equal(typeof parseLinkFrame, "function");
+assert.equal(typeof validateLinkClientFrame, "function");
+assert.equal(typeof signLinkNonce, "function");
+assert.equal(typeof verifyLinkNonce, "function");
 `;
 
     execFileSync(process.execPath, ["--input-type=module", "-e", runtimeSmoke], {
@@ -444,6 +468,14 @@ import {
   type DurableObjectStorageLike,
 } from "@colorado-startups/cloudflare-free-tier-guard/durable-objects";
 import {
+  DEFAULT_LINK_LIMITS,
+  createHibernatingLinkRelay,
+  parseLinkFrame,
+  validateLinkClientFrame,
+  type HibernatingLinkRelayInstance,
+  type HibernatingLinkRelayOptions,
+} from "@colorado-startups/cloudflare-free-tier-guard/link";
+import {
   HibernatingLinkRelay,
   buildAgentCard,
   buildMcpAppUiResource,
@@ -493,6 +525,12 @@ export type CheckTypes = {
   doStorageType: DurableObjectStorageLike;
   relayClass: typeof HibernatingLinkRelay;
   relayFactory: typeof createLinkRelay;
+  linkLimits: typeof DEFAULT_LINK_LIMITS;
+  linkRelayFactory: typeof createHibernatingLinkRelay;
+  linkRelayInstance: HibernatingLinkRelayInstance;
+  linkRelayOptions: HibernatingLinkRelayOptions;
+  linkParseFrame: typeof parseLinkFrame;
+  linkValidateFrame: typeof validateLinkClientFrame;
   agentCard: typeof buildAgentCard;
   serverCard: typeof buildServerCard;
   mcpApp: typeof buildMcpAppUiResource;

@@ -34,6 +34,10 @@
       {
         "name": "GUARD_DO",
         "class_name": "GuardTestDurableObject"
+      },
+      {
+        "name": "LINK_DO",
+        "class_name": "LinkRelayTestDurableObject"
       }
     ]
   },
@@ -41,6 +45,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["GuardTestDurableObject"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["LinkRelayTestDurableObject"]
     }
   ]
 }
