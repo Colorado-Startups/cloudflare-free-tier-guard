@@ -161,5 +161,35 @@ describe("Durable Objects free-tier guard in workerd", () => {
     expect(usage.sqlRowsRead).toBe(expectedReads);
     expect(usage.sqlRowsWritten).toBe(expectedWrites);
     expect(usage.alarms).toBe(1);
+
+    // Pre-flight 8,192-byte ledger headroom bound rejects near-cap reservations without advancing counters.
+    const currentDbSize = usage.databaseSizeBytes ?? 0;
+    expect(currentDbSize).toBeGreaterThan(0);
+    const headroomDeniedRes = await SELF.fetch("https://example.test/do/reserve?name=cfg7-test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requests: 1,
+        perObjectStorageBytesCap: currentDbSize + 1_024,
+        caps: {
+          requestsPerDay: 5,
+          sqlRowsWrittenPerDay: 100,
+          alarmsPerDay: 2,
+        },
+        now: FIXED_NOW.toISOString(),
+      }),
+    });
+    expect(headroomDeniedRes.status).toBe(429);
+    const headroomDenied = (await headroomDeniedRes.json()) as DurableObjectSqlReservationResult;
+    expect(headroomDenied.allowed).toBe(false);
+    expect(headroomDenied.breachedMetric).toBe("storage_bytes");
+
+    const usageAfterRes = await SELF.fetch(
+      `https://example.test/do/usage?name=cfg7-test&now=${encodeURIComponent(FIXED_NOW.toISOString())}`,
+    );
+    expect(usageAfterRes.status).toBe(200);
+    const usageAfter = (await usageAfterRes.json()) as DurableObjectSqlUsage;
+    expect(usageAfter.requests).toBe(1);
+    expect(usageAfter.sqlRowsWritten).toBe(expectedWrites);
   });
 });

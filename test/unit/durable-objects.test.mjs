@@ -7,6 +7,7 @@ import {
   DURABLE_OBJECT_DEFAULT_MEMORY_MB,
   DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS,
   DURABLE_OBJECT_SPEND_METERS,
+  DURABLE_OBJECT_SQL_LEDGER_PAGE_HEADROOM_BYTES,
   DURABLE_OBJECT_SQL_LEDGER_READS,
   DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT,
   DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER,
@@ -116,6 +117,7 @@ test("CLOUDFLARE_FREE_TIER_LIMITS.durableObjects is deeply frozen with verified 
   assert.equal(DURABLE_OBJECT_DEFAULT_MEMORY_MB, 128);
   assert.equal(DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS, 60_000);
   assert.equal(DURABLE_OBJECT_SQL_LEDGER_READS, 5);
+  assert.equal(DURABLE_OBJECT_SQL_LEDGER_PAGE_HEADROOM_BYTES, 8_192);
   assert.equal(DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT, 2);
   assert.equal(DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER, 2);
   assert.equal(Object.isFrozen(DURABLE_OBJECT_SPEND_METERS), true);
@@ -367,19 +369,19 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
   ensureDurableObjectSpendCountersTable(storage);
 
   // 5 positive meters (requests, gbSeconds, rowsRead, rowsWritten, alarms) ->
-  // ledger reads = 5, ledger writes = 5 * 2 = 10.
+  // ledger reads = 5, ledger writes = 5 * 2 = 10, pre-flight ledger headroom = 8,192 bytes.
   const ok = reserveDurableObjectSqlBudget(storage, {
     requests: 1,
     durationMs: 1_000, // 125 milli-GB-s
     sqlRowsRead: 50,
     sqlRowsWritten: 5,
     alarms: 1,
-    perObjectStorageBytesCap: 2_000,
+    perObjectStorageBytesCap: 20_000,
     caps: {
       requestsPerDay: 10,
       sqlRowsWrittenPerDay: 20, // 15 used on first call
       alarmsPerDay: 2,
-      storageBytesCap: 2_000,
+      storageBytesCap: 20_000,
     },
     now: FIXED_NOW,
   });
@@ -400,12 +402,12 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
     sqlRowsRead: 10,
     sqlRowsWritten: 2,
     alarms: 1,
-    perObjectStorageBytesCap: 2_000,
+    perObjectStorageBytesCap: 20_000,
     caps: {
       requestsPerDay: 10,
       sqlRowsWrittenPerDay: 20,
       alarmsPerDay: 2,
-      storageBytesCap: 2_000,
+      storageBytesCap: 20_000,
     },
     now: FIXED_NOW,
   });
@@ -415,11 +417,11 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
   assert.equal(denied.retryAfterSeconds, 3_600);
   assert.deepEqual(denied.used, ok.used);
 
-  // Breach perObjectStorageBytesCap via databaseSize + requestedStorageBytes.
+  // Breach perObjectStorageBytesCap via databaseSize + requestedStorageBytes + headroom.
   const storageDenied = reserveDurableObjectSqlBudget(storage, {
     requests: 1,
-    requestedStorageBytes: 1_001, // 1000 + 1001 > 2000
-    perObjectStorageBytesCap: 2_000,
+    requestedStorageBytes: 11_001, // 1000 + 11001 + 8192 = 20193 > 20000
+    perObjectStorageBytesCap: 20_000,
     caps: { storageBytesCap: 4_500_000_000 },
     now: FIXED_NOW,
   });
@@ -456,17 +458,51 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
     RangeError,
   );
 
-  // Works identically without transactionSync.
-  const noTx = createMockSqlStorage({ withTransactions: false });
-  const noTxDenied = reserveDurableObjectSqlBudget(noTx, {
-    requests: 1,
-    sqlRowsWritten: 1,
-    perObjectStorageBytesCap: 45_000_000,
-    caps: { sqlRowsWrittenPerDay: 5 }, // needs 1 + 6 = 7
+  // Missing transactionSync throws TypeError before issuing any SQL statements.
+  let noTxQueries = 0;
+  const noTx = {
+    sql: {
+      databaseSize: 1_000,
+      exec() {
+        noTxQueries += 1;
+        return { toArray: () => [] };
+      },
+    },
+  };
+  assert.throws(
+    () =>
+      reserveDurableObjectSqlBudget(noTx, {
+        requests: 1,
+        sqlRowsWritten: 1,
+        perObjectStorageBytesCap: 45_000_000,
+        caps: { sqlRowsWrittenPerDay: 5 },
+        now: FIXED_NOW,
+      }),
+    TypeError,
+  );
+  assert.equal(noTxQueries, 0);
+
+  // Negative ledgerPageHeadroomBytes fails closed with RangeError.
+  assert.throws(
+    () =>
+      reserveDurableObjectSqlBudget(storage, {
+        requests: 1,
+        perObjectStorageBytesCap: 45_000_000,
+        ledgerPageHeadroomBytes: -1,
+        now: FIXED_NOW,
+      }),
+    RangeError,
+  );
+
+  // Zero-meter storage-only check charges 0 ledger headroom.
+  const storageOnlyStorage = createMockSqlStorage({ databaseSize: 1_000 });
+  const storageOnlyOk = reserveDurableObjectSqlBudget(storageOnlyStorage, {
+    requestedStorageBytes: 500,
+    perObjectStorageBytesCap: 1_500,
     now: FIXED_NOW,
   });
-  assert.equal(noTxDenied.allowed, false);
-  assert.equal(getDurableObjectSqlUsage(noTx, FIXED_NOW).requests, 0);
+  assert.equal(storageOnlyOk.allowed, true);
+  assert.equal(storageOnlyOk.status, 200);
 
   // Mutually exclusive durationMs and gbSeconds.
   assert.throws(
@@ -504,15 +540,15 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
   assert.equal(sizeDenied.breachedMetric, "storage_bytes");
   assert.equal(getDurableObjectSqlUsage(noSizeStorage, FIXED_NOW).requests, 0);
 
-  // Uncapped alarms overflow throws RangeError BEFORE mutating requests without transactionSync.
-  const noTxOverflow = createMockSqlStorage({ withTransactions: false });
-  noTxOverflow.rows.set(
+  // Uncapped alarms overflow throws RangeError BEFORE mutating requests.
+  const alarmOverflowStorage = createMockSqlStorage();
+  alarmOverflowStorage.rows.set(
     `${DURABLE_OBJECT_SPEND_METERS.alarms}\u00002026-12-28`,
     Number.MAX_SAFE_INTEGER,
   );
   assert.throws(
     () =>
-      reserveDurableObjectSqlBudget(noTxOverflow, {
+      reserveDurableObjectSqlBudget(alarmOverflowStorage, {
         requests: 1,
         alarms: 1,
         perObjectStorageBytesCap: 45_000_000,
@@ -520,7 +556,7 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
       }),
     RangeError,
   );
-  assert.equal(getDurableObjectSqlUsage(noTxOverflow, FIXED_NOW).requests, 0);
+  assert.equal(getDurableObjectSqlUsage(alarmOverflowStorage, FIXED_NOW).requests, 0);
 
   // reserveDurableObjectD1Budget rejects requestedStorageBytes > 0 and records uncapped alarms.
   const captured = [];
@@ -558,7 +594,42 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
   assert.equal(captured[0].values[2], 2);
   assert.equal(captured[0].values[3], Number.MAX_SAFE_INTEGER);
 
-  // Post-write databaseSize growth (from inserting new daily counter rows) rolls back the transaction.
+  // Pre-flight ledger-page headroom check fails closed with zero INSERTs near storage cap.
+  let headroomInserts = 0;
+  let headroomSelects = 0;
+  const headroomStorage = {
+    sql: {
+      databaseSize: 1_000,
+      exec(query) {
+        const trimmed = query.trim();
+        if (trimmed.startsWith("CREATE TABLE")) return { toArray: () => [] };
+        if (trimmed.startsWith("SELECT used")) {
+          headroomSelects += 1;
+          return { toArray: () => [] };
+        }
+        if (trimmed.startsWith("INSERT INTO spend_counters")) {
+          headroomInserts += 1;
+          return { toArray: () => [{ used: 1 }] };
+        }
+        throw new Error(`Unexpected SQL: ${query}`);
+      },
+    },
+    transactionSync(closure) {
+      return closure();
+    },
+  };
+  const headroomDenied = reserveDurableObjectSqlBudget(headroomStorage, {
+    requests: 1,
+    perObjectStorageBytesCap: 8_000, // 1,000 + 8,192 headroom > 8,000
+    now: FIXED_NOW,
+  });
+  assert.equal(headroomDenied.allowed, false);
+  assert.equal(headroomDenied.status, 429);
+  assert.equal(headroomDenied.breachedMetric, "storage_bytes");
+  assert.equal(headroomInserts, 0);
+  assert.equal(headroomSelects, 5);
+
+  // Post-write databaseSize growth beyond pre-flight headroom (3 pages) rolls back the transaction.
   let selectCount = 0;
   let dbSizeNow = 1_000;
   const rows = new Map();
@@ -579,7 +650,7 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
           const key = `${bindings[0]}\u0000${bindings[1]}`;
           const next = (rows.get(key) ?? 0) + bindings[2];
           rows.set(key, next);
-          dbSizeNow = 1_000 + 4_096; // simulates SQLite allocating a page during ledger insert
+          dbSizeNow = 1_000 + 12_288; // simulates multi-page SQLite growth past 8,192-byte headroom
           return { toArray: () => [{ used: next }] };
         }
         throw new Error(`Unexpected SQL: ${query}`);
@@ -599,7 +670,7 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
   };
   const grownDenied = reserveDurableObjectSqlBudget(growingStorage, {
     requests: 1,
-    perObjectStorageBytesCap: 2_000,
+    perObjectStorageBytesCap: 12_000, // passes pre-flight (1,000 + 8,192 <= 12,000), fails post-write (13,288 > 12,000)
     now: FIXED_NOW,
   });
   assert.equal(grownDenied.allowed, false);
