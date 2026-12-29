@@ -8,10 +8,12 @@ import {
   RESEND_CLAIM_LEASE_MS,
   RESEND_FREE_CONTACT_CAP,
   addResendContact,
-  deleteResendEmail,
+  deleteResendContactVerified,
   emailSha256Hex,
+  listResendContacts,
   normalizeContactEmail,
   unsubscribeResendEmail,
+  type ListResendContactsOptions,
   type ResendClientOptions,
   type ResendOutcome,
 } from "./client.js";
@@ -85,6 +87,423 @@ export interface ReconcileResendCounts {
   unsubscribed: number;
   deferred: number;
   failed: number;
+}
+
+export interface ResendCapacitySnapshot {
+  readonly trackedSlots: number;
+  readonly slotTableSynced: number;
+  readonly slotTableReserving: number;
+  readonly unlinkedSyncedMembers: number;
+  readonly suppressionCount: number;
+  readonly contactCap: number;
+  readonly remainingBeforeCap: number;
+}
+
+export interface SeedResendInventoryOptions extends ResendGuardOptions, ListResendContactsOptions {
+  readonly recordUnsubscribedSuppressions?: boolean | undefined;
+  readonly pruneMissing?: boolean | undefined;
+}
+
+export interface SeedResendInventoryResult {
+  readonly outcome: ResendOutcome | "skipped";
+  readonly status: number | null;
+  readonly complete: boolean;
+  readonly pagesFetched: number;
+  readonly remoteContacts: number;
+  readonly remoteUnsubscribed: number;
+  readonly slotsInserted: number;
+  readonly slotsUpdated: number;
+  readonly slotsPruned: number;
+  readonly suppressionsRecorded: number;
+  readonly totalTrackedSlots: number;
+  readonly remainingBeforeCap: number;
+}
+
+export interface DeleteResendMemberContactInput {
+  readonly memberId?: string | undefined;
+  readonly email: string;
+  readonly suppressReason?: string | undefined;
+  readonly deleteMemberRow?: boolean | undefined;
+}
+
+export interface DeleteResendMemberContactResult {
+  readonly emailSha256: string;
+  readonly outcome: ResendOutcome | "skipped";
+  readonly confirmedDeleted: boolean;
+  readonly status: number | null;
+  readonly slotReleased: boolean;
+  readonly slotRetained: boolean;
+  readonly memberDeleted: boolean;
+  readonly suppressionRecorded: boolean;
+}
+
+const TRACKED_CAPACITY_SQL =
+  "(SELECT COUNT(*) FROM resend_contact_slots) + " +
+  "(SELECT COUNT(*) FROM community_members m " +
+  "WHERE m.resend_synced = 1 " +
+  "AND NOT EXISTS (SELECT 1 FROM resend_contact_slots s WHERE s.member_id = m.id))";
+
+async function upsertSyncedSlot(
+  db: ResendD1DatabaseLike,
+  emailHash: string,
+  memberId: string | null,
+  nowIso: string,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO resend_contact_slots
+         (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at)
+       VALUES (?, 'synced', NULL, NULL, ?, ?, ?)
+       ON CONFLICT(email_sha256) DO UPDATE SET
+         status = 'synced',
+         claim_token = NULL,
+         claim_expires_at = NULL,
+         member_id = ?,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(emailHash, memberId, nowIso, nowIso, memberId)
+    .run();
+}
+
+/**
+ * Returns a PII-free capacity snapshot across `resend_contact_slots` and any
+ * legacy `community_members` rows with `resend_synced = 1` not yet linked to a
+ * slot row. Preserves expired `reserving` rows in capacity counts until
+ * reclaimed or confirmed deleted.
+ */
+export async function getResendCapacitySnapshot(
+  db: ResendD1DatabaseLike,
+  opts: Pick<ResendGuardOptions, "contactCap" | "slotMode"> = {},
+): Promise<ResendCapacitySnapshot> {
+  const contactCap = resolveCap(opts);
+  const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
+
+  const slotSyncedRow = await db
+    .prepare("SELECT COUNT(*) AS n FROM resend_contact_slots WHERE status = 'synced'")
+    .first<{ n: number }>();
+  const slotReservingRow = await db
+    .prepare("SELECT COUNT(*) AS n FROM resend_contact_slots WHERE status = 'reserving'")
+    .first<{ n: number }>();
+  const suppressionRow = await db
+    .prepare("SELECT COUNT(*) AS n FROM email_suppressions")
+    .first<{ n: number }>();
+
+  let unlinkedSyncedMembers = 0;
+  if (useMemberTables) {
+    const unlinkedRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM community_members m
+         WHERE m.resend_synced = 1
+           AND NOT EXISTS (SELECT 1 FROM resend_contact_slots s WHERE s.member_id = m.id)`,
+      )
+      .first<{ n: number }>();
+    unlinkedSyncedMembers = unlinkedRow?.n ?? 0;
+  }
+
+  const slotTableSynced = slotSyncedRow?.n ?? 0;
+  const slotTableReserving = slotReservingRow?.n ?? 0;
+  const suppressionCount = suppressionRow?.n ?? 0;
+  const trackedSlots = slotTableSynced + slotTableReserving + unlinkedSyncedMembers;
+  const remainingBeforeCap = trackedSlots >= contactCap ? 0 : contactCap - trackedSlots;
+
+  return {
+    trackedSlots,
+    slotTableSynced,
+    slotTableReserving,
+    unlinkedSyncedMembers,
+    suppressionCount,
+    contactCap,
+    remainingBeforeCap,
+  };
+}
+
+/**
+ * Seeds the member-lifecycle-independent `resend_contact_slots` ledger from
+ * existing remote Resend Contacts before admitting new writes. Stores SHA-256
+ * hashes only (zero raw emails), links matching `community_members` IDs in
+ * shared mode to avoid double-counting, optionally records unsubscribed remote
+ * contacts in `email_suppressions`, and prunes missing `synced` rows only when
+ * `pruneMissing` is true on a complete global (non-segmented) listing using a
+ * pre-listing snapshot watermark so concurrent reservations are never dropped.
+ */
+export async function seedResendInventory(
+  db: ResendD1DatabaseLike,
+  env: Pick<ResendGuardEnv, "RESEND_API_KEY">,
+  opts: SeedResendInventoryOptions = {},
+): Promise<SeedResendInventoryResult> {
+  const now = opts.now ?? new Date();
+  const seedStartedAtIso = now.toISOString();
+  const contactCap = resolveCap(opts);
+  const recordUnsubscribed = opts.recordUnsubscribedSuppressions !== false;
+  const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
+
+  // Snapshot existing rows BEFORE listing Resend so rows created or promoted
+  // while pagination is in flight are never erroneously pruned.
+  const preExistingRows = await db
+    .prepare("SELECT email_sha256, status, member_id, updated_at FROM resend_contact_slots")
+    .all<{ email_sha256: string; status: string; member_id: string | null; updated_at: string }>();
+  const preExisting = new Map<string, { status: string; memberId: string | null; updatedAt: string }>();
+  for (const row of preExistingRows.results ?? []) {
+    preExisting.set(row.email_sha256, {
+      status: row.status,
+      memberId: row.member_id,
+      updatedAt: row.updated_at,
+    });
+  }
+
+  const listed = await listResendContacts(env.RESEND_API_KEY, opts);
+  if (listed.outcome !== "ok") {
+    const snapshot = await getResendCapacitySnapshot(db, { contactCap, slotMode: opts.slotMode });
+    return {
+      outcome: listed.outcome,
+      status: listed.status,
+      complete: false,
+      pagesFetched: listed.pagesFetched,
+      remoteContacts: listed.totalContacts,
+      remoteUnsubscribed: listed.unsubscribedCount,
+      slotsInserted: 0,
+      slotsUpdated: 0,
+      slotsPruned: 0,
+      suppressionsRecorded: 0,
+      totalTrackedSlots: snapshot.trackedSlots,
+      remainingBeforeCap: snapshot.remainingBeforeCap,
+    };
+  }
+
+  const memberByHash = new Map<string, { id: string; emailNormalized: string }>();
+  if (useMemberTables) {
+    await backfillMemberNormalizedEmails(db);
+    const members = await db
+      .prepare("SELECT id, email, email_normalized FROM community_members")
+      .all<{ id: string; email: string; email_normalized: string | null }>();
+    for (const row of members.results ?? []) {
+      const normalized = row.email_normalized ?? normalizeContactEmail(row.email);
+      const hash = await emailSha256Hex(normalized);
+      memberByHash.set(hash, { id: row.id, emailNormalized: normalized });
+    }
+  }
+
+  const remoteHashes = new Set<string>();
+  let slotsInserted = 0;
+  let slotsUpdated = 0;
+  let suppressionsRecorded = 0;
+
+  for (const contact of listed.contacts) {
+    remoteHashes.add(contact.emailSha256);
+    const matchedMemberId = memberByHash.get(contact.emailSha256)?.id ?? null;
+    const prev = preExisting.get(contact.emailSha256);
+    if (!prev) {
+      await db
+        .prepare(
+          `INSERT INTO resend_contact_slots
+             (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at)
+           VALUES (?, 'synced', NULL, NULL, ?, ?, ?)
+           ON CONFLICT(email_sha256) DO UPDATE SET
+             status = 'synced',
+             claim_token = NULL,
+             claim_expires_at = NULL,
+             member_id = COALESCE(excluded.member_id, resend_contact_slots.member_id),
+             updated_at = excluded.updated_at`,
+        )
+        .bind(contact.emailSha256, matchedMemberId, seedStartedAtIso, seedStartedAtIso)
+        .run();
+      slotsInserted += 1;
+    } else {
+      await db
+        .prepare(
+          `UPDATE resend_contact_slots
+           SET status = 'synced',
+               claim_token = NULL,
+               claim_expires_at = NULL,
+               member_id = COALESCE(?, member_id),
+               updated_at = ?
+           WHERE email_sha256 = ?`,
+        )
+        .bind(matchedMemberId, seedStartedAtIso, contact.emailSha256)
+        .run();
+      slotsUpdated += 1;
+    }
+
+    if (contact.unsubscribed && recordUnsubscribed) {
+      const supRes = await db
+        .prepare(
+          "INSERT INTO email_suppressions (email_sha256, reason, created_at) VALUES (?, 'resend_inventory_unsubscribed', ?) " +
+            "ON CONFLICT(email_sha256) DO NOTHING",
+        )
+        .bind(contact.emailSha256, seedStartedAtIso)
+        .run();
+      if ((supRes.meta?.changes ?? 0) > 0) {
+        suppressionsRecorded += 1;
+      }
+    }
+  }
+
+  let slotsPruned = 0;
+  if (opts.pruneMissing === true && listed.complete === true && !opts.segmentId) {
+    for (const [hash, info] of preExisting.entries()) {
+      if (info.status === "synced" && info.updatedAt <= seedStartedAtIso && !remoteHashes.has(hash)) {
+        const delRes = await db
+          .prepare(
+            "DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'synced' AND updated_at <= ?",
+          )
+          .bind(hash, seedStartedAtIso)
+          .run();
+        if ((delRes.meta?.changes ?? 0) > 0) {
+          slotsPruned += 1;
+          if (useMemberTables) {
+            const matched = memberByHash.get(hash);
+            if (matched) {
+              await db
+                .prepare(
+                  `UPDATE community_members
+                   SET resend_synced = 0,
+                       resend_contact_id = NULL,
+                       resend_claim_token = NULL,
+                       resend_claim_expires_at = NULL,
+                       resend_slot_owner = NULL,
+                       resend_sync_status = CASE WHEN resend_sync_status = 'suppressed' THEN 'suppressed' ELSE 'pending' END,
+                       updated_at = ?
+                   WHERE id = ?
+                     AND email_normalized = ?
+                     AND resend_synced = 1`,
+                )
+                .bind(seedStartedAtIso, matched.id, matched.emailNormalized)
+                .run();
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const snapshot = await getResendCapacitySnapshot(db, { contactCap, slotMode: opts.slotMode });
+  return {
+    outcome: "ok",
+    status: listed.status,
+    complete: listed.complete,
+    pagesFetched: listed.pagesFetched,
+    remoteContacts: listed.totalContacts,
+    remoteUnsubscribed: listed.unsubscribedCount,
+    slotsInserted,
+    slotsUpdated,
+    slotsPruned,
+    suppressionsRecorded,
+    totalTrackedSlots: snapshot.trackedSlots,
+    remainingBeforeCap: snapshot.remainingBeforeCap,
+  };
+}
+
+/**
+ * Deletes a member contact from Resend with verified confirmation before
+ * releasing its `resend_contact_slots` capacity row. If remote deletion fails
+ * or is skipped (missing API key), the hash-only slot row is retained even when
+ * the `community_members` row is deleted so free-tier capacity never drops
+ * silently. When `memberId` is provided, requires `email_normalized` to match
+ * `input.email` before resetting or deleting the member row.
+ */
+export async function deleteResendMemberContact(
+  db: ResendD1DatabaseLike,
+  env: Pick<ResendGuardEnv, "RESEND_API_KEY">,
+  input: DeleteResendMemberContactInput,
+  opts: ResendGuardOptions = {},
+): Promise<DeleteResendMemberContactResult> {
+  const now = opts.now ?? new Date();
+  const nowIso = now.toISOString();
+  const normalized = normalizeContactEmail(input.email);
+  const emailHash = await emailSha256Hex(normalized);
+  const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
+
+  let suppressionRecorded = false;
+  if (input.suppressReason) {
+    await recordEmailSuppression(db, normalized, input.suppressReason, now);
+    suppressionRecorded = true;
+  }
+
+  const existingSlot = await db
+    .prepare("SELECT status, member_id FROM resend_contact_slots WHERE email_sha256 = ?")
+    .bind(emailHash)
+    .first<{ status: string; member_id: string | null }>();
+
+  let memberRow: { id: string; resend_synced: number } | null = null;
+  if (useMemberTables) {
+    if (input.memberId) {
+      await ensureMemberNormalizedEmail(db, input.memberId);
+      memberRow = await db
+        .prepare("SELECT id, resend_synced FROM community_members WHERE id = ? AND email_normalized = ?")
+        .bind(input.memberId, normalized)
+        .first<{ id: string; resend_synced: number }>();
+    } else {
+      await backfillMemberNormalizedEmailsBounded(db);
+      memberRow = await db
+        .prepare(
+          `SELECT m.id, m.resend_synced
+           FROM community_members m
+           LEFT JOIN member_preferences mp ON mp.member_id = m.id
+           WHERE m.email_normalized = ?
+           ${MEMBER_PRECEDENCE_ORDER}`,
+        )
+        .bind(normalized)
+        .first<{ id: string; resend_synced: number }>();
+    }
+  }
+
+  const effectiveMemberId = memberRow?.id ?? (input.memberId ? null : existingSlot?.member_id ?? null);
+  const hadSlot = Boolean(existingSlot) || memberRow?.resend_synced === 1;
+
+  if (hadSlot) {
+    await upsertSyncedSlot(db, emailHash, effectiveMemberId, nowIso);
+  }
+
+  const delResult = await deleteResendContactVerified(env.RESEND_API_KEY, normalized, opts);
+  let slotReleased = false;
+  let slotRetained = false;
+
+  if (delResult.confirmedDeleted) {
+    await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+    slotReleased = hadSlot;
+    if (!input.deleteMemberRow && effectiveMemberId && useMemberTables) {
+      await db
+        .prepare(
+          `UPDATE community_members
+           SET resend_synced = 0,
+               resend_contact_id = NULL,
+               resend_claim_token = NULL,
+               resend_claim_expires_at = NULL,
+               resend_slot_owner = NULL,
+               resend_sync_status = CASE WHEN resend_sync_status = 'suppressed' THEN 'suppressed' ELSE 'pending' END,
+               updated_at = ?
+           WHERE id = ? AND email_normalized = ?`,
+        )
+        .bind(nowIso, effectiveMemberId, normalized)
+        .run();
+    }
+  } else if (hadSlot) {
+    await upsertSyncedSlot(db, emailHash, input.deleteMemberRow ? null : effectiveMemberId, nowIso);
+    slotRetained = true;
+    if (delResult.outcome !== "skipped" && delResult.outcome !== "unavailable") {
+      await unsubscribeResendEmail(env.RESEND_API_KEY, normalized, opts);
+    }
+  }
+
+  let memberDeleted = false;
+  if (input.deleteMemberRow && effectiveMemberId && useMemberTables) {
+    const deleteMemberRes = await db
+      .prepare("DELETE FROM community_members WHERE id = ? AND email_normalized = ?")
+      .bind(effectiveMemberId, normalized)
+      .run();
+    memberDeleted = (deleteMemberRes.meta?.changes ?? 0) > 0;
+  }
+
+  return {
+    emailSha256: emailHash,
+    outcome: delResult.outcome,
+    confirmedDeleted: delResult.confirmedDeleted,
+    status: delResult.status,
+    slotReleased,
+    slotRetained,
+    memberDeleted,
+    suppressionRecorded,
+  };
 }
 
 function resolveCap(opts?: ResendGuardOptions): number {
@@ -278,10 +697,11 @@ export async function syncResendContactGuarded(
   const staleCutoffIso = new Date(now.getTime() - claimLeaseMs).toISOString();
   const current = await db
     .prepare(
-      "SELECT resend_synced, resend_sync_status, resend_claim_expires_at, resend_slot_owner, updated_at FROM community_members WHERE id = ?",
+      "SELECT email, resend_synced, resend_sync_status, resend_claim_expires_at, resend_slot_owner, updated_at FROM community_members WHERE id = ?",
     )
     .bind(input.memberId)
     .first<{
+      email: string;
       resend_synced: number;
       resend_sync_status: string;
       resend_claim_expires_at: string | null;
@@ -304,6 +724,31 @@ export async function syncResendContactGuarded(
   const leaseExpiresIso = new Date(now.getTime() + claimLeaseMs).toISOString();
   let heldClaimToken: string | null = null;
   let ownsNewSlot = false;
+  let ownsLedgerLease = false;
+
+  if (hasSlot && current && normalizeContactEmail(current.email) === normalizedInput) {
+    // Ensure legacy pre-CFG-12 synced members have a durable ledger row only
+    // when the call matches the member's current normalized email.
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO resend_contact_slots
+           (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at)
+         VALUES (?, 'synced', NULL, NULL, ?, ?, ?)`,
+      )
+      .bind(emailHash, input.memberId, nowIso, nowIso)
+      .run();
+  }
+
+  const releaseLedgerLeaseIfOwned = async (): Promise<void> => {
+    if (!ownsLedgerLease || !heldClaimToken) return;
+    await db
+      .prepare(
+        "DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
+      )
+      .bind(emailHash, heldClaimToken)
+      .run();
+    ownsLedgerLease = false;
+  };
 
   const tryReserveFreshSlot = async (requireOptIn: boolean): Promise<GuardedResendSyncStatus | "reserved"> => {
     const enforceSuppression = !input.allowVerifiedReoptIn;
@@ -311,6 +756,94 @@ export async function syncResendContactGuarded(
       ? " AND resend_sync_status != 'suppressed' AND NOT EXISTS (SELECT 1 FROM email_suppressions WHERE email_sha256 = ?)"
       : "";
     const suppressionBindings = enforceSuppression ? [emailHash] : [];
+
+    // Check existing ledger row first (never blindly purge expired leases per #35).
+    let preSlot = await db
+      .prepare("SELECT status, claim_expires_at, member_id FROM resend_contact_slots WHERE email_sha256 = ?")
+      .bind(emailHash)
+      .first<{ status: string; claim_expires_at: string | null; member_id: string | null }>();
+
+    if (preSlot?.status === "reserving") {
+      if (preSlot.claim_expires_at !== null && preSlot.claim_expires_at > nowIso) {
+        return "cap_deferred";
+      }
+      // Reclaim expired lease on the same email without consuming an extra slot.
+      const reclaimSlot = await db
+        .prepare(
+          `UPDATE resend_contact_slots
+           SET claim_token = ?, claim_expires_at = ?, updated_at = ?
+           WHERE email_sha256 = ?
+             AND status = 'reserving'
+             AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
+        )
+        .bind(claimToken, leaseExpiresIso, nowIso, emailHash, nowIso)
+        .run();
+      if ((reclaimSlot.meta?.changes ?? 0) === 0) {
+        return "cap_deferred";
+      }
+    }
+
+    let alreadyTracked = preSlot?.status === "synced" || preSlot?.status === "reserving";
+    if (!alreadyTracked) {
+      const slotInsert = await db
+        .prepare(
+          `INSERT INTO resend_contact_slots
+             (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at)
+           SELECT ?, 'reserving', ?, ?, ?, ?, ?
+           WHERE NOT EXISTS (
+             SELECT 1 FROM resend_contact_slots WHERE email_sha256 = ?
+           )
+             AND (${TRACKED_CAPACITY_SQL}) < ?${
+               enforceSuppression
+                 ? " AND NOT EXISTS (SELECT 1 FROM email_suppressions WHERE email_sha256 = ?)"
+                 : ""
+             }`,
+        )
+        .bind(
+          emailHash,
+          claimToken,
+          leaseExpiresIso,
+          input.memberId,
+          nowIso,
+          nowIso,
+          emailHash,
+          contactCap,
+          ...suppressionBindings,
+        )
+        .run();
+
+      if ((slotInsert.meta?.changes ?? 0) === 1) {
+        ownsLedgerLease = true;
+      } else {
+        if (enforceSuppression && (await isEmailSuppressed(db, normalizedInput))) {
+          return "suppressed";
+        }
+        preSlot = await db
+          .prepare("SELECT status, claim_expires_at, member_id FROM resend_contact_slots WHERE email_sha256 = ?")
+          .bind(emailHash)
+          .first<{ status: string; claim_expires_at: string | null; member_id: string | null }>();
+        if (preSlot?.status === "reserving") {
+          return "cap_deferred";
+        }
+        if (preSlot?.status === "synced") {
+          alreadyTracked = true;
+        } else {
+          await db
+            .prepare(
+              "UPDATE community_members SET resend_sync_status = 'cap_deferred', updated_at = ? WHERE id = ? AND email_normalized = ? AND resend_synced = 0 AND resend_sync_status != 'suppressed'",
+            )
+            .bind(nowIso, input.memberId, normalizedInput)
+            .run();
+          const countRow = await db
+            .prepare(`SELECT (${TRACKED_CAPACITY_SQL}) AS n`)
+            .first<{ n: number }>();
+          const syncedCount = countRow?.n ?? contactCap;
+          opts.onWarn?.(`resend contact sync deferred at free cap: synced=${syncedCount} cap=${contactCap}`);
+          return "cap_deferred";
+        }
+      }
+    }
+
     const reserve = requireOptIn
       ? await db
           .prepare(
@@ -324,7 +857,6 @@ export async function syncResendContactGuarded(
              WHERE id = ?
                AND resend_synced = 0
                AND email_normalized = ?
-               AND ((SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots WHERE email_sha256 != ?)) < ?
                AND EXISTS (
                  SELECT 1 FROM member_preferences
                  WHERE member_id = ? AND newsletter_opt_in = 1
@@ -337,8 +869,6 @@ export async function syncResendContactGuarded(
             nowIso,
             input.memberId,
             normalizedInput,
-            emailHash,
-            contactCap,
             input.memberId,
             ...suppressionBindings,
           )
@@ -354,8 +884,7 @@ export async function syncResendContactGuarded(
                  updated_at = ?
              WHERE id = ?
                AND resend_synced = 0
-               AND email_normalized = ?
-               AND ((SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots WHERE email_sha256 != ?)) < ?${suppressionClause}`,
+               AND email_normalized = ?${suppressionClause}`,
           )
           .bind(
             claimToken,
@@ -364,13 +893,14 @@ export async function syncResendContactGuarded(
             nowIso,
             input.memberId,
             normalizedInput,
-            emailHash,
-            contactCap,
             ...suppressionBindings,
           )
           .run();
 
     if ((reserve.meta?.changes ?? 0) === 0) {
+      heldClaimToken = claimToken;
+      await releaseLedgerLeaseIfOwned();
+      heldClaimToken = null;
       const recheck = await db
         .prepare(
           `SELECT m.email, m.resend_synced, m.resend_sync_status, mp.newsletter_opt_in
@@ -398,14 +928,17 @@ export async function syncResendContactGuarded(
         )
         .bind(nowIso, input.memberId, normalizedInput)
         .run();
-      const countRow = await db
-        .prepare(
-          "SELECT (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots) AS n",
-        )
-        .first<{ n: number }>();
-      const syncedCount = countRow?.n ?? contactCap;
-      opts.onWarn?.(`resend contact sync deferred at free cap: synced=${syncedCount} cap=${contactCap}`);
       return "cap_deferred";
+    }
+
+    if (alreadyTracked) {
+      // Link member_id only after the community_members reservation succeeds.
+      await db
+        .prepare(
+          "UPDATE resend_contact_slots SET member_id = ?, updated_at = ? WHERE email_sha256 = ? AND (member_id IS NULL OR member_id = ?)",
+        )
+        .bind(input.memberId, nowIso, emailHash, input.memberId)
+        .run();
     }
     heldClaimToken = claimToken;
     ownsNewSlot = true;
@@ -581,12 +1114,22 @@ export async function syncResendContactGuarded(
             .run();
           keptMemberSlot = (fallback.meta?.changes ?? 0) > 0;
         }
-        // Member row owns the reserved slot only if we updated it; remove any duplicate anonymous slot.
-        if (keptMemberSlot) {
-          await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+        // Keep capacity reserved in BOTH community_members and the ledger
+        // row on uncertain delivery failures (timeout, network error, 5xx/429).
+        if (keptMemberSlot && ownsLedgerLease) {
+          await db
+            .prepare(
+              `UPDATE resend_contact_slots
+               SET claim_token = NULL, claim_expires_at = NULL, member_id = ?, updated_at = ?
+               WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?`,
+            )
+            .bind(input.memberId, nowIso, emailHash, heldClaimToken)
+            .run();
+          ownsLedgerLease = false;
         }
         return "failed";
       }
+      await releaseLedgerLeaseIfOwned();
       const rollback = await db
         .prepare(
           `UPDATE community_members
@@ -686,11 +1229,28 @@ export async function syncResendContactGuarded(
     : false;
 
   const removeStaleContact = async (): Promise<void> => {
-    const delOut = await deleteResendEmail(env.RESEND_API_KEY, input.email, opts);
-    if (delOut === "ok") {
+    const delResult = await deleteResendContactVerified(env.RESEND_API_KEY, input.email, opts);
+    if (delResult.confirmedDeleted) {
       await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
-    } else if (delOut !== "skipped") {
-      await unsubscribeResendEmail(env.RESEND_API_KEY, input.email, opts);
+    } else {
+      // Preserve the hash-only slot without clobbering another member's link.
+      await db
+        .prepare(
+          `INSERT INTO resend_contact_slots
+             (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at)
+           VALUES (?, 'synced', NULL, NULL, NULL, ?, ?)
+           ON CONFLICT(email_sha256) DO UPDATE SET
+             status = 'synced',
+             claim_token = NULL,
+             claim_expires_at = NULL,
+             member_id = CASE WHEN resend_contact_slots.member_id = ? THEN NULL ELSE resend_contact_slots.member_id END,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(emailHash, nowIso, nowIso, input.memberId)
+        .run();
+      if (delResult.outcome !== "skipped" && delResult.outcome !== "unavailable") {
+        await unsubscribeResendEmail(env.RESEND_API_KEY, input.email, opts);
+      }
     }
   };
 
@@ -727,7 +1287,8 @@ export async function syncResendContactGuarded(
     if ((update.meta?.changes ?? 0) === 0) {
       return "cap_deferred";
     }
-    await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+    // Retain the ledger slot row because unsubscribed contacts still count against Resend's contact limit.
+    await upsertSyncedSlot(db, emailHash, input.memberId, nowIso);
     return nextStatus;
   };
 
@@ -804,7 +1365,9 @@ export async function syncResendContactGuarded(
     return "cap_deferred";
   }
 
-  await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
+  // Retain the hash-only resend_contact_slots row after member finalization so
+  // capacity accounting remains independent of community_members deletions.
+  await upsertSyncedSlot(db, emailHash, input.memberId, nowIso);
   return "synced";
 }
 
@@ -863,7 +1426,7 @@ export async function syncSlotResendContactGuarded(
 
   const countUsedSlots = async (): Promise<number> => {
     const sql = useMemberTables
-      ? "SELECT (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) + (SELECT COUNT(*) FROM resend_contact_slots) AS n"
+      ? `SELECT (${TRACKED_CAPACITY_SQL}) AS n`
       : "SELECT COUNT(*) AS n FROM resend_contact_slots";
     const row = await db.prepare(sql).first<{ n: number }>();
     return row?.n ?? 0;
@@ -897,14 +1460,16 @@ export async function syncSlotResendContactGuarded(
     }
 
     if (await isEmailSuppressed(db, normalized)) {
-      const delOut = await deleteResendEmail(apiKey, normalized, opts);
-      if (delOut === "ok") {
+      const delResult = await deleteResendContactVerified(apiKey, normalized, opts);
+      if (delResult.confirmedDeleted) {
         await db
           .prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?")
           .bind(emailHash, claimToken)
           .run();
       } else {
-        await unsubscribeResendEmail(apiKey, normalized, opts);
+        if (delResult.outcome !== "skipped" && delResult.outcome !== "unavailable") {
+          await unsubscribeResendEmail(apiKey, normalized, opts);
+        }
         await db
           .prepare(
             "UPDATE resend_contact_slots SET status = 'synced', claim_token = NULL, claim_expires_at = NULL, updated_at = ? WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
@@ -940,14 +1505,16 @@ export async function syncSlotResendContactGuarded(
       return { status: "in_progress", outcome: null };
     }
     if (await isEmailSuppressed(db, normalized)) {
-      const delOut = await deleteResendEmail(apiKey, normalized, opts);
-      if (delOut === "ok") {
+      const delResult = await deleteResendContactVerified(apiKey, normalized, opts);
+      if (delResult.confirmedDeleted) {
         await db
           .prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?")
           .bind(emailHash, reclaimToken)
           .run();
       } else {
-        await unsubscribeResendEmail(apiKey, normalized, opts);
+        if (delResult.outcome !== "skipped" && delResult.outcome !== "unavailable") {
+          await unsubscribeResendEmail(apiKey, normalized, opts);
+        }
         await db
           .prepare(
             "UPDATE resend_contact_slots SET claim_token = NULL, claim_expires_at = NULL, updated_at = ? WHERE email_sha256 = ? AND status = 'reserving' AND claim_token = ?",
@@ -1076,10 +1643,10 @@ export async function syncSlotResendContactGuarded(
       return { status: "failed", outcome: res.outcome };
     }
     if (await isEmailSuppressed(db, normalized)) {
-      const delOut = await deleteResendEmail(apiKey, normalized, opts);
-      if (delOut === "ok") {
+      const delResult = await deleteResendContactVerified(apiKey, normalized, opts);
+      if (delResult.confirmedDeleted) {
         await db.prepare("DELETE FROM resend_contact_slots WHERE email_sha256 = ?").bind(emailHash).run();
-      } else {
+      } else if (delResult.outcome !== "skipped" && delResult.outcome !== "unavailable") {
         await unsubscribeResendEmail(apiKey, normalized, opts);
       }
       return { status: "suppressed", outcome: null };
@@ -1116,10 +1683,7 @@ export async function syncSlotResendContactGuarded(
              AND NOT EXISTS (
                SELECT 1 FROM community_members WHERE email_normalized = ? AND resend_synced = 1
              )
-             AND (
-               (SELECT COUNT(*) FROM community_members WHERE resend_synced = 1) +
-               (SELECT COUNT(*) FROM resend_contact_slots)
-             ) < ?`,
+             AND (${TRACKED_CAPACITY_SQL}) < ?`,
         )
         .bind(
           emailHash,
