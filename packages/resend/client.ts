@@ -436,10 +436,8 @@ export async function deleteResendContactVerified(
         } catch {
           return { outcome: "delivery", confirmedDeleted: false, status: res.status };
         }
-        if (parsed && typeof parsed === "object" && "deleted" in parsed) {
-          if ((parsed as { deleted?: unknown }).deleted !== true) {
-            return { outcome: "delivery", confirmedDeleted: false, status: res.status };
-          }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (parsed as { deleted?: unknown }).deleted !== true) {
+          return { outcome: "delivery", confirmedDeleted: false, status: res.status };
         }
       }
       return { outcome: "ok", confirmedDeleted: true, status: res.status };

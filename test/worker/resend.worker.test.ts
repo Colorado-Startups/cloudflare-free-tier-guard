@@ -917,7 +917,7 @@ describe("internationalized email matching via email_normalized (#24)", () => {
       db,
       TEST_ENV,
       { memberId: "m-1", email: "wrong@example.org", optedIn: true },
-      { contactCap: 2, now, fetchImpl: async () => new Response("{}", { status: 200 }) },
+      { contactCap: 2, now, fetchImpl: async () => new Response(JSON.stringify({ deleted: true }), { status: 200 }) },
     );
     const phantom = await db
       .prepare("SELECT COUNT(*) AS n FROM resend_contact_slots WHERE email_sha256 = ?")
@@ -965,17 +965,43 @@ describe("internationalized email matching via email_normalized (#24)", () => {
       ),
     ).toBe("synced");
 
-    // Mismatched memberId/email must NOT delete m-other.
+    // Mismatched memberId/email must fail closed: zero Resend calls, no
+    // suppression recorded, m-other untouched, and m-del-1's slot link intact.
+    let mismatchCalls = 0;
     const mismatch = await deleteResendMemberContact(
       db,
       TEST_ENV,
-      { memberId: "m-other", email: "leave1@example.org", deleteMemberRow: true },
-      { now, fetchImpl: async () => new Response("{}", { status: 500 }) },
+      { memberId: "m-other", email: "leave1@example.org", deleteMemberRow: true, suppressReason: "account_deleted" },
+      {
+        now,
+        fetchImpl: async () => {
+          mismatchCalls += 1;
+          return new Response("{}", { status: 500 });
+        },
+      },
     );
-    expect(mismatch.memberDeleted).toBe(false);
+    expect(mismatch).toEqual({
+      emailSha256: await emailSha256Hex("leave1@example.org"),
+      outcome: "skipped",
+      confirmedDeleted: false,
+      status: null,
+      slotReleased: false,
+      slotRetained: true,
+      memberDeleted: false,
+      suppressionRecorded: false,
+    });
+    expect(mismatchCalls).toBe(0);
+    expect(await isEmailSuppressed(db, "leave1@example.org")).toBe(false);
     expect(
       await db.prepare("SELECT COUNT(*) AS n FROM community_members WHERE id = 'm-other'").first<{ n: number }>(),
     ).toEqual({ n: 1 });
+    expect(
+      await db
+        .prepare("SELECT member_id FROM resend_contact_slots WHERE email_sha256 = ?")
+        .bind(await emailSha256Hex("leave1@example.org"))
+        .first<{ member_id: string | null }>(),
+    ).toEqual({ member_id: "m-del-1" });
+    expect((await getResendCapacitySnapshot(db, { contactCap: 1 })).trackedSlots).toBe(1);
 
     // Raw member deletion must NOT free capacity while the ledger row exists.
     await db.prepare("DELETE FROM community_members WHERE id = 'm-del-1'").run();

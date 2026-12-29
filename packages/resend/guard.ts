@@ -274,12 +274,14 @@ export async function seedResendInventory(
   if (useMemberTables) {
     await backfillMemberNormalizedEmails(db);
     const members = await db
-      .prepare("SELECT id, email, email_normalized FROM community_members")
+      .prepare("SELECT id, email, email_normalized FROM community_members ORDER BY resend_synced DESC, id ASC")
       .all<{ id: string; email: string; email_normalized: string | null }>();
     for (const row of members.results ?? []) {
       const normalized = row.email_normalized ?? normalizeContactEmail(row.email);
       const hash = await emailSha256Hex(normalized);
-      memberByHash.set(hash, { id: row.id, emailNormalized: normalized });
+      if (!memberByHash.has(hash)) {
+        memberByHash.set(hash, { id: row.id, emailNormalized: normalized });
+      }
     }
   }
 
@@ -413,12 +415,6 @@ export async function deleteResendMemberContact(
   const emailHash = await emailSha256Hex(normalized);
   const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
 
-  let suppressionRecorded = false;
-  if (input.suppressReason) {
-    await recordEmailSuppression(db, normalized, input.suppressReason, now);
-    suppressionRecorded = true;
-  }
-
   const existingSlot = await db
     .prepare("SELECT status, member_id FROM resend_contact_slots WHERE email_sha256 = ?")
     .bind(emailHash)
@@ -432,6 +428,20 @@ export async function deleteResendMemberContact(
         .prepare("SELECT id, resend_synced FROM community_members WHERE id = ? AND email_normalized = ?")
         .bind(input.memberId, normalized)
         .first<{ id: string; resend_synced: number }>();
+      // Fail closed on mismatched memberId/email before suppressing, touching
+      // the slot ledger, or calling Resend for the real owner's email.
+      if (!memberRow) {
+        return {
+          emailSha256: emailHash,
+          outcome: "skipped",
+          confirmedDeleted: false,
+          status: null,
+          slotReleased: false,
+          slotRetained: Boolean(existingSlot),
+          memberDeleted: false,
+          suppressionRecorded: false,
+        };
+      }
     } else {
       await backfillMemberNormalizedEmailsBounded(db);
       memberRow = await db
@@ -445,6 +455,12 @@ export async function deleteResendMemberContact(
         .bind(normalized)
         .first<{ id: string; resend_synced: number }>();
     }
+  }
+
+  let suppressionRecorded = false;
+  if (input.suppressReason) {
+    await recordEmailSuppression(db, normalized, input.suppressReason, now);
+    suppressionRecorded = true;
   }
 
   const effectiveMemberId = memberRow?.id ?? (input.memberId ? null : existingSlot?.member_id ?? null);

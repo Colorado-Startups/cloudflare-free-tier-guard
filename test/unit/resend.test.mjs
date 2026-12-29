@@ -335,6 +335,12 @@ test("deleteResendContactVerified confirms true deletes and fails closed on dele
   );
   assert.deepEqual(
     await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(JSON.stringify({}), { status: 200 }),
+    }),
+    { outcome: "delivery", confirmedDeleted: false, status: 200 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
       fetchImpl: async () => new Response("<html>proxy error</html>", { status: 200 }),
     }),
     { outcome: "delivery", confirmedDeleted: false, status: 200 },
