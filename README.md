@@ -34,7 +34,7 @@ flowchart LR
 | `createMeteredWorkersAiBinding()` | Wraps `env.AI` with pre-flight D1 Neuron holds, `@cf/` & non-PRC model enforcement, gateway refusal, and unbilled-refusal release (`./workers-ai`) |
 | `createWorkersAiClient()` | Zero-retry typed client (`runText`, `runJson`, `embed`, `generateImage`, `transcribe`, `listModels`) with optional D1 budget (`./workers-ai`) |
 | `parseLlamaGuardVerdict()`, `checkGrounding()` | Fail-closed Llama Guard 3 safety verifier and deterministic grounding/echo checker (`./workers-ai`) |
-| `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `recordEmailSuppression()`, `buildRawPlainTextEmail()` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppression ledger, SQL migrations, and zero-dep RFC 5322 MIME builder (`./resend`) |
+| `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `seedResendInventory()`, `deleteResendMemberContact()`, `getResendCapacitySnapshot()`, `listResendContacts()`, `deleteResendContactVerified()`, `recordEmailSuppression()`, `buildRawPlainTextEmail()` | Lease-guarded `950`-contact D1 sync, member-lifecycle-independent capacity ledger, remote inventory seeding, verified delete gating, append-only SHA-256 suppression ledger, SQL migrations, and zero-dep RFC 5322 MIME builder (`./resend`) |
 | `runBackup()`, `runDrill()`, `runRestore()`, `pruneRuns()`, `backupConfigProblems()`, `createBackupWorkflowStepAdapter()` | Configurable D1 + R2 Cloudflare Workflow backup engine (`9` GB / `100k` Class A guards), immutable object copying, and zero-egress SHA-256 scratch-bucket restore drills returning counts and hashes only (`./backup`) |
 | `createMcpWorkerHandler()`, `createServerCardHandler()`, `createAgentCardHandler()`, `buildMcpAppCardHtml()`, `HibernatingLinkRelay` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay without OAuth/token issuance (`./edge`) |
 | `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
@@ -75,6 +75,7 @@ if (!check.allowed) {
 | `CFG-3` | Resend `950`-contact cap, `60`s lease guard, and append-only SHA-256 suppression engine | Done |
 | `CFG-4` | Cross-region D1 + R2 backup Workflow and SHA-256 scratch-bucket restore drills | Done |
 | `CFG-5` | Hardened `/mcp`, A2A `agent-card.json`, SEP-1865 MCP Apps, and hibernating `/link` WS relay | Done |
+| `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Done |
 
 ## Local Checks
 

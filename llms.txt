@@ -20,7 +20,7 @@
 - `.` -> `dist/packages/index.js` / `dist/packages/index.d.ts` (re-exports `./core`, `./workers-ai`, `./resend`, `./backup`, and `./edge`)
 - `./core` -> `dist/packages/core/index.js` / `dist/packages/core/index.d.ts`
 - `./workers-ai` -> `dist/packages/workers-ai/index.js` / `dist/packages/workers-ai/index.d.ts` (atomic D1 `spend_counters` Neuron cap, SSE `tapSseUsage`, non-PRC Workers AI catalog, zero-retry client, Llama Guard 3 verifier, and deterministic grounding checker)
-- `./resend` -> `dist/packages/resend/index.js` / `dist/packages/resend/index.d.ts` (Resend `950`-contact lease-guarded D1 sync, append-only SHA-256 `email_suppressions` ledger, D1 migrations, and zero-dep RFC 5322 MIME builder)
+- `./resend` -> `dist/packages/resend/index.js` / `dist/packages/resend/index.d.ts` (Resend `950`-contact lease-guarded D1 sync, member-lifecycle-independent capacity ledger, cursor-paginated `listResendContacts()`, `seedResendInventory()`, verified `deleteResendMemberContact()`, append-only SHA-256 `email_suppressions` ledger, D1 migrations, and zero-dep RFC 5322 MIME builder)
 - `./backup` -> `dist/packages/backup/index.js` / `dist/packages/backup/index.d.ts` (configurable D1 + R2 Cloudflare Workflow backup engine, `9` GB / `100k` Class A guards, zero-egress SHA-256 restore drills returning counts and hashes only)
 - `./edge` -> `dist/packages/edge/index.js` / `dist/packages/edge/index.d.ts` (hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay)
 

@@ -4,10 +4,13 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   RESEND_GUARD_MIGRATION_SQL,
   RESEND_MEMBER_SYNC_SCHEMA_SQL,
+  deleteResendMemberContact,
   emailSha256Hex,
+  getResendCapacitySnapshot,
   isEmailSuppressed,
   reconcilePendingResendPreferences,
   recordEmailSuppression,
+  seedResendInventory,
   syncResendContactGuarded,
   syncSlotResendContactGuarded,
   type ResendD1DatabaseLike,
@@ -252,5 +255,281 @@ describe("resend guard in workerd D1", () => {
       .prepare("SELECT resend_sync_status FROM community_members WHERE id = 'm-optout'")
       .first<{ resend_sync_status: string }>();
     expect(row?.resend_sync_status).toBe("suppressed");
+  });
+
+  it("seeds pre-populated Resend inventory on empty D1, blocks writes at cap, and records unsubscribed suppressions", async () => {
+    const db = dbHandle();
+    const remote = Array.from({ length: 5 }, (_, idx) => ({
+      id: `ct_${idx + 1}`,
+      email: `existing-${idx + 1}@example.org`,
+      unsubscribed: idx === 2,
+      created_at: "2026-12-01T00:00:00.000Z",
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/contacts" && !url.search) {
+        throw new Error("should not call POST /contacts");
+      }
+      const after = url.searchParams.get("after");
+      const limit = Number(url.searchParams.get("limit") ?? "2");
+      const start = after ? remote.findIndex((r) => r.id === after) + 1 : 0;
+      const slice = remote.slice(start, start + limit);
+      const hasMore = start + limit < remote.length;
+      return new Response(
+        JSON.stringify({ object: "list", has_more: hasMore, data: slice }),
+        { status: 200 },
+      );
+    };
+
+    const seeded = await seedResendInventory(db, TEST_ENV, {
+      pageSize: 2,
+      contactCap: 5,
+      now: new Date("2026-12-02T00:00:00.000Z"),
+      fetchImpl,
+    });
+    expect(seeded).toEqual({
+      outcome: "ok",
+      status: 200,
+      complete: true,
+      pagesFetched: 3,
+      remoteContacts: 5,
+      remoteUnsubscribed: 1,
+      slotsInserted: 5,
+      slotsUpdated: 0,
+      slotsPruned: 0,
+      suppressionsRecorded: 1,
+      totalTrackedSlots: 5,
+      remainingBeforeCap: 0,
+    });
+
+    expect(await isEmailSuppressed(db, "existing-3@example.org")).toBe(true);
+    expect(await isEmailSuppressed(db, "existing-1@example.org")).toBe(false);
+
+    await seedMember("m-new", "newcomer@example.org");
+    let postCalled = false;
+    const blockFetch: typeof fetch = async () => {
+      postCalled = true;
+      return new Response(JSON.stringify({ id: "ct_bad" }), { status: 201 });
+    };
+
+    const memberRes = await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-new", email: "newcomer@example.org", optedIn: true },
+      { contactCap: 5, now: new Date("2026-12-02T00:00:00.000Z"), fetchImpl: blockFetch },
+    );
+    expect(memberRes).toBe("cap_deferred");
+    const slotRes = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: "anon@example.org" },
+      { contactCap: 5, now: new Date("2026-12-02T00:00:00.000Z"), fetchImpl: blockFetch },
+    );
+    expect(slotRes.status).toBe("cap_deferred");
+    expect(postCalled).toBe(false);
+  });
+
+  it("links existing synced members during inventory seed without double-counting", async () => {
+    const db = dbHandle();
+    await seedMember("m-1", "shared@example.org", 1, "synced", 1);
+
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          object: "list",
+          has_more: false,
+          data: [{ id: "ct_shared", email: "SHARED@example.org", unsubscribed: false }],
+        }),
+        { status: 200 },
+      );
+
+    const seeded = await seedResendInventory(db, TEST_ENV, {
+      contactCap: 2,
+      now: new Date("2026-12-02T00:00:00.000Z"),
+      fetchImpl,
+    });
+    expect(seeded.totalTrackedSlots).toBe(1);
+    expect(seeded.remainingBeforeCap).toBe(1);
+
+    const snap = await getResendCapacitySnapshot(db, {
+      contactCap: 2,
+      now: new Date("2026-12-02T00:00:00.000Z"),
+    });
+    expect(snap.slotTableSynced).toBe(1);
+    expect(snap.unlinkedSyncedMembers).toBe(0);
+    expect(snap.trackedSlots).toBe(1);
+  });
+
+  it("retains hash-only ledger slot across member deletion until remote delete is confirmed", async () => {
+    const db = dbHandle();
+    const now = new Date("2026-12-02T00:00:00.000Z");
+    await seedMember("m-del-1", "leave1@example.org");
+    await seedMember("m-next", "next@example.org");
+
+    const okCreate: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: "ct_leave1" }), { status: 201 });
+    expect(
+      await syncResendContactGuarded(
+        db,
+        TEST_ENV,
+        { memberId: "m-del-1", email: "leave1@example.org", optedIn: true },
+        { contactCap: 1, now, fetchImpl: okCreate },
+      ),
+    ).toBe("synced");
+
+    // Raw member deletion must NOT free capacity while the ledger row exists.
+    await db.prepare("DELETE FROM community_members WHERE id = 'm-del-1'").run();
+    const snapAfterRaw = await getResendCapacitySnapshot(db, { contactCap: 1, now });
+    expect(snapAfterRaw.trackedSlots).toBe(1);
+    expect(snapAfterRaw.remainingBeforeCap).toBe(0);
+
+    // Failed remote delete retains the ledger slot.
+    const failDel = await deleteResendMemberContact(
+      db,
+      TEST_ENV,
+      { email: "leave1@example.org" },
+      {
+        now,
+        fetchImpl: async (_url, init) =>
+          new Response("{}", { status: init?.method === "DELETE" ? 500 : 200 }),
+      },
+    );
+    expect(failDel.confirmedDeleted).toBe(false);
+    expect(failDel.slotReleased).toBe(false);
+    expect(failDel.slotRetained).toBe(true);
+    expect(
+      await syncResendContactGuarded(
+        db,
+        TEST_ENV,
+        { memberId: "m-next", email: "next@example.org", optedIn: true },
+        { contactCap: 1, now, fetchImpl: okCreate },
+      ),
+    ).toBe("cap_deferred");
+
+    // Missing API key also retains the ledger slot.
+    const skipDel = await deleteResendMemberContact(
+      db,
+      {},
+      { email: "leave1@example.org" },
+      { now },
+    );
+    expect(skipDel.outcome).toBe("skipped");
+    expect(skipDel.confirmedDeleted).toBe(false);
+    expect(skipDel.slotRetained).toBe(true);
+
+    // Confirmed remote delete releases the slot and lets the next member sync.
+    const confirmedDel = await deleteResendMemberContact(
+      db,
+      TEST_ENV,
+      { email: "leave1@example.org", suppressReason: "account_deleted" },
+      {
+        now,
+        fetchImpl: async () => new Response(JSON.stringify({ deleted: true }), { status: 200 }),
+      },
+    );
+    expect(confirmedDel.confirmedDeleted).toBe(true);
+    expect(confirmedDel.slotReleased).toBe(true);
+    expect(confirmedDel.suppressionRecorded).toBe(true);
+    expect(await isEmailSuppressed(db, "leave1@example.org")).toBe(true);
+
+    expect(
+      await syncResendContactGuarded(
+        db,
+        TEST_ENV,
+        { memberId: "m-next", email: "next@example.org", optedIn: true },
+        { contactCap: 1, now, fetchImpl: okCreate },
+      ),
+    ).toBe("synced");
+  });
+
+  it("deletes member row and retains capacity slot when deleteResendMemberContact fails remotely", async () => {
+    const db = dbHandle();
+    const now = new Date("2026-12-02T00:00:00.000Z");
+    await seedMember("m-gone", "gone@example.org");
+    await syncResendContactGuarded(
+      db,
+      TEST_ENV,
+      { memberId: "m-gone", email: "gone@example.org", optedIn: true },
+      { contactCap: 2, now, fetchImpl: async () => new Response(JSON.stringify({ id: "ct_g" }), { status: 201 }) },
+    );
+
+    const res = await deleteResendMemberContact(
+      db,
+      TEST_ENV,
+      { memberId: "m-gone", email: "gone@example.org", deleteMemberRow: true, suppressReason: "account_deleted" },
+      { now, fetchImpl: async () => new Response(JSON.stringify({ deleted: false }), { status: 200 }) },
+    );
+    expect(res.memberDeleted).toBe(true);
+    expect(res.confirmedDeleted).toBe(false);
+    expect(res.slotRetained).toBe(true);
+    expect(await isEmailSuppressed(db, "gone@example.org")).toBe(true);
+
+    const snap = await getResendCapacitySnapshot(db, { contactCap: 2, now });
+    expect(snap.trackedSlots).toBe(1);
+    const slotRow = await db
+      .prepare("SELECT status, member_id FROM resend_contact_slots WHERE email_sha256 = ?")
+      .bind(await emailSha256Hex("gone@example.org"))
+      .first<{ status: string; member_id: string | null }>();
+    expect(slotRow).toEqual({ status: "synced", member_id: null });
+  });
+
+  it("prunes missing synced slots only on complete global seed, never partial or segmented", async () => {
+    const db = dbHandle();
+    const now = new Date("2026-12-02T00:00:00.000Z");
+    const staleHash = await emailSha256Hex("stale@example.org");
+    const keepHash = await emailSha256Hex("keep@example.org");
+    await db
+      .prepare("INSERT INTO resend_contact_slots (email_sha256, status, member_id, created_at, updated_at) VALUES (?, 'synced', NULL, ?, ?)")
+      .bind(staleHash, now.toISOString(), now.toISOString())
+      .run();
+    await db
+      .prepare("INSERT INTO resend_contact_slots (email_sha256, status, member_id, created_at, updated_at) VALUES (?, 'synced', NULL, ?, ?)")
+      .bind(keepHash, now.toISOString(), now.toISOString())
+      .run();
+
+    // Segmented seed must NOT prune.
+    const segSeed = await seedResendInventory(db, TEST_ENV, {
+      segmentId: "seg_1",
+      pruneMissing: true,
+      now,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ object: "list", has_more: false, data: [{ id: "ct_k", email: "keep@example.org", unsubscribed: false }] }),
+          { status: 200 },
+        ),
+    });
+    expect(segSeed.slotsPruned).toBe(0);
+    expect(segSeed.totalTrackedSlots).toBe(2);
+
+    // Incomplete seed (maxPages exceeded) must NOT prune.
+    const incSeed = await seedResendInventory(db, TEST_ENV, {
+      pruneMissing: true,
+      maxPages: 1,
+      pageSize: 1,
+      now,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ object: "list", has_more: true, data: [{ id: "ct_k", email: "keep@example.org", unsubscribed: false }] }),
+          { status: 200 },
+        ),
+    });
+    expect(incSeed.complete).toBe(false);
+    expect(incSeed.slotsPruned).toBe(0);
+    expect(incSeed.totalTrackedSlots).toBe(2);
+
+    // Complete global seed prunes the missing synced slot.
+    const fullSeed = await seedResendInventory(db, TEST_ENV, {
+      pruneMissing: true,
+      now,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ object: "list", has_more: false, data: [{ id: "ct_k", email: "keep@example.org", unsubscribed: false }] }),
+          { status: 200 },
+        ),
+    });
+    expect(fullSeed.complete).toBe(true);
+    expect(fullSeed.slotsPruned).toBe(1);
+    expect(fullSeed.totalTrackedSlots).toBe(1);
   });
 });

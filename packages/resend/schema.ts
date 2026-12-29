@@ -15,12 +15,27 @@ CREATE TABLE IF NOT EXISTS resend_contact_slots (
   status TEXT NOT NULL CHECK (status IN ('reserving', 'synced')),
   claim_token TEXT,
   claim_expires_at TEXT,
+  member_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_resend_contact_slots_status_expires
   ON resend_contact_slots(status, claim_expires_at);
+CREATE INDEX IF NOT EXISTS idx_resend_contact_slots_member_id
+  ON resend_contact_slots(member_id);
+`.trim();
+
+/**
+ * ALTER statements for upgrading an existing \`resend_contact_slots\` table to
+ * track an optional non-FK \`member_id\` link for deduplicated,
+ * member-lifecycle-independent capacity accounting.
+ */
+export const RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL = `
+ALTER TABLE resend_contact_slots ADD COLUMN member_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_resend_contact_slots_member_id
+  ON resend_contact_slots(member_id);
 `.trim();
 
 export const EMAIL_SUPPRESSIONS_MIGRATION_SQL = `

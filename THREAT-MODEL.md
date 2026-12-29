@@ -2,7 +2,7 @@
 
 ## Scope
 
-`@colorado-startups/cloudflare-free-tier-guard` (`CFG-1`) provides deeply frozen free-tier limit constants, fail-closed integer budget checks, hardened HTTP `429` responses, and a local `workerd` test harness.
+`@colorado-startups/cloudflare-free-tier-guard` (`CFG-1` through `CFG-5`, `CFG-12`) provides deeply frozen free-tier limit constants, fail-closed integer budget checks, hardened HTTP `429` responses, atomic D1 Workers AI spend caps, a member-lifecycle-independent Resend `950`-contact capacity ledger with remote inventory seeding, D1+R2 backup/restore drills, hardened `/mcp`/A2A/`/link` edge handlers, and a local `workerd` test harness.
 
 ## Trust Boundaries & Mitigations
 
@@ -14,9 +14,9 @@
 | Node-only API leakage breaking `workerd` deploys | `test/unit/limits.test.mjs` statically rejects `node:`, `process.`, and `Buffer.` across `packages/` and `dist/`, and CI executes real `workerd` tests via `@cloudflare/vitest-plugin` |
 | Live Cloudflare account access during CI | `vitest.config.ts` sets `remoteBindings: false` and `wrangler.jsonc` uses a synthetic zero-UUID D1 ID |
 | Secret leakage into public Git history | CI `secret-scan` runs SHA-256-verified `gitleaks 8.30.1` on every PR and push |
+| Silent Resend cap overrun from unseeded remote contacts or deleted member rows | `seedResendInventory()` seeds hash-only `resend_contact_slots` rows via cursor-paginated `listResendContacts()` before admitting writes; `syncResendContactGuarded()` retains hash-only slots after finalization and unsubscribes; `deleteResendMemberContact()` releases capacity only after `deleteResendContactVerified()` confirms deletion |
 
 ## Residual Risks
 
-- Resend contact cap enforcement and SHA-256 suppression storage arrive in `CFG-3`.
-- Cross-region D1+R2 backup and restore drills arrive in `CFG-4`.
-- Hardened `/mcp`, A2A, and `/link` WebSocket routing arrive in `CFG-5`.
+- `seedResendInventory()` relies on a non-segmented global listing (`complete === true`) to safely prune stale slots; segmented or truncated runs deliberately retain existing rows.
+- When remote deletion fails or lacks `RESEND_API_KEY`, retained hash-only slots conservatively hold capacity until a subsequent confirmed delete or complete inventory re-seed.

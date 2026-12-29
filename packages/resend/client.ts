@@ -40,6 +40,35 @@ export interface ResendContactResult {
   readonly status: number | null;
 }
 
+export interface ResendRemoteContactSummary {
+  readonly id: string;
+  readonly emailSha256: string;
+  readonly unsubscribed: boolean;
+  readonly createdAt: string | null;
+}
+
+export interface ListResendContactsOptions extends ResendClientOptions {
+  readonly segmentId?: string | undefined;
+  readonly pageSize?: number | undefined;
+  readonly maxPages?: number | undefined;
+}
+
+export interface ListResendContactsResult {
+  readonly outcome: ResendOutcome | "skipped";
+  readonly status: number | null;
+  readonly complete: boolean;
+  readonly pagesFetched: number;
+  readonly totalContacts: number;
+  readonly unsubscribedCount: number;
+  readonly contacts: readonly ResendRemoteContactSummary[];
+}
+
+export interface DeleteResendContactResult {
+  readonly outcome: ResendOutcome | "skipped";
+  readonly confirmedDeleted: boolean;
+  readonly status: number | null;
+}
+
 const encoder = new TextEncoder();
 
 export function resendStatusOutcome(status: number): ResendOutcome {
@@ -188,12 +217,182 @@ export async function unsubscribeResendEmail(
   }
 }
 
-export async function deleteResendEmail(
+export async function listResendContacts(
+  apiKey: string | undefined,
+  options: ListResendContactsOptions = {},
+): Promise<ListResendContactsResult> {
+  const pageSize = options.pageSize ?? 100;
+  const maxPages = options.maxPages ?? 100;
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+    throw new RangeError("pageSize must be an integer between 1 and 100");
+  }
+  if (!Number.isSafeInteger(maxPages) || maxPages <= 0) {
+    throw new RangeError("maxPages must be a positive safe integer");
+  }
+  if (!apiKey) {
+    return {
+      outcome: "skipped",
+      status: null,
+      complete: false,
+      pagesFetched: 0,
+      totalContacts: 0,
+      unsubscribedCount: 0,
+      contacts: [],
+    };
+  }
+
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const apiBase = stripTrailingSlash(options.apiBase ?? RESEND_API_BASE);
+  const timeoutMs = options.timeoutMs ?? RESEND_TIMEOUT_MS;
+  const userAgent = options.userAgent ?? RESEND_DEFAULT_USER_AGENT;
+
+  const contacts: ResendRemoteContactSummary[] = [];
+  const seenHashes = new Set<string>();
+  const seenCursors = new Set<string>();
+  let unsubscribedCount = 0;
+  let pagesFetched = 0;
+  let after: string | null = null;
+  let lastStatus: number | null = null;
+
+  while (pagesFetched < maxPages) {
+    const params = new URLSearchParams({ limit: String(pageSize) });
+    if (options.segmentId) params.set("segment_id", options.segmentId);
+    if (after) params.set("after", after);
+
+    let res: Response;
+    try {
+      res = await fetchFn(`${apiBase}/contacts?${params.toString()}`, {
+        method: "GET",
+        headers: buildHeaders(apiKey, userAgent),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch {
+      return {
+        outcome: "delivery",
+        status: null,
+        complete: false,
+        pagesFetched,
+        totalContacts: contacts.length,
+        unsubscribedCount,
+        contacts,
+      };
+    }
+
+    lastStatus = res.status;
+    pagesFetched += 1;
+    const outcome = resendStatusOutcome(res.status);
+    if (outcome !== "ok") {
+      return {
+        outcome,
+        status: res.status,
+        complete: false,
+        pagesFetched,
+        totalContacts: contacts.length,
+        unsubscribedCount,
+        contacts,
+      };
+    }
+
+    let payload: { data?: unknown; has_more?: unknown };
+    try {
+      payload = (await res.json()) as { data?: unknown; has_more?: unknown };
+    } catch {
+      return {
+        outcome: "delivery",
+        status: res.status,
+        complete: false,
+        pagesFetched,
+        totalContacts: contacts.length,
+        unsubscribedCount,
+        contacts,
+      };
+    }
+
+    if (!payload || !Array.isArray(payload.data)) {
+      return {
+        outcome: "delivery",
+        status: res.status,
+        complete: false,
+        pagesFetched,
+        totalContacts: contacts.length,
+        unsubscribedCount,
+        contacts,
+      };
+    }
+
+    let lastId: string | null = null;
+    for (const rawItem of payload.data) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const item = rawItem as {
+        id?: unknown;
+        email?: unknown;
+        unsubscribed?: unknown;
+        created_at?: unknown;
+      };
+      const id = typeof item.id === "string" && item.id.length > 0 && item.id.length <= 128 ? item.id : null;
+      if (id) lastId = id;
+      const rawEmail = typeof item.email === "string" ? normalizeContactEmail(item.email) : "";
+      if (!id || !rawEmail) continue;
+      const emailSha256 = await emailSha256Hex(rawEmail);
+      if (seenHashes.has(emailSha256)) continue;
+      seenHashes.add(emailSha256);
+      const unsubscribed = item.unsubscribed === true;
+      if (unsubscribed) unsubscribedCount += 1;
+      contacts.push({
+        id,
+        emailSha256,
+        unsubscribed,
+        createdAt: typeof item.created_at === "string" ? item.created_at : null,
+      });
+    }
+
+    const hasMore = payload.has_more === true;
+    if (!hasMore) {
+      return {
+        outcome: "ok",
+        status: res.status,
+        complete: true,
+        pagesFetched,
+        totalContacts: contacts.length,
+        unsubscribedCount,
+        contacts,
+      };
+    }
+
+    if (!lastId || seenCursors.has(lastId)) {
+      return {
+        outcome: "delivery",
+        status: res.status,
+        complete: false,
+        pagesFetched,
+        totalContacts: contacts.length,
+        unsubscribedCount,
+        contacts,
+      };
+    }
+    seenCursors.add(lastId);
+    after = lastId;
+  }
+
+  return {
+    outcome: "ok",
+    status: lastStatus,
+    complete: false,
+    pagesFetched,
+    totalContacts: contacts.length,
+    unsubscribedCount,
+    contacts,
+  };
+}
+
+export async function deleteResendContactVerified(
   apiKey: string | undefined,
   email: string,
   options: ResendClientOptions = {},
-): Promise<ResendOutcome | "skipped"> {
-  if (!apiKey) return "skipped";
+): Promise<DeleteResendContactResult> {
+  if (!apiKey) {
+    return { outcome: "skipped", confirmedDeleted: false, status: null };
+  }
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const apiBase = stripTrailingSlash(options.apiBase ?? RESEND_API_BASE);
   const timeoutMs = options.timeoutMs ?? RESEND_TIMEOUT_MS;
@@ -206,9 +405,34 @@ export async function deleteResendEmail(
       headers: buildHeaders(apiKey, userAgent),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (res.status === 404) return "ok";
-    return resendStatusOutcome(res.status);
+    if (res.status === 404) {
+      return { outcome: "ok", confirmedDeleted: true, status: 404 };
+    }
+    if (res.status >= 200 && res.status < 300) {
+      try {
+        const text = await res.text();
+        if (text.trim().length > 0) {
+          const parsed = JSON.parse(text) as { deleted?: unknown };
+          if (parsed && typeof parsed === "object" && parsed.deleted === false) {
+            return { outcome: "delivery", confirmedDeleted: false, status: res.status };
+          }
+        }
+      } catch {
+        // Non-JSON or empty 2xx response still confirms HTTP deletion success.
+      }
+      return { outcome: "ok", confirmedDeleted: true, status: res.status };
+    }
+    return { outcome: resendStatusOutcome(res.status), confirmedDeleted: false, status: res.status };
   } catch {
-    return "delivery";
+    return { outcome: "delivery", confirmedDeleted: false, status: null };
   }
+}
+
+export async function deleteResendEmail(
+  apiKey: string | undefined,
+  email: string,
+  options: ResendClientOptions = {},
+): Promise<ResendOutcome | "skipped"> {
+  const result = await deleteResendContactVerified(apiKey, email, options);
+  return result.outcome;
 }
