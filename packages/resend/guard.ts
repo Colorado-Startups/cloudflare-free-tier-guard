@@ -335,7 +335,9 @@ export async function seedResendInventory(
           .bind(contact.emailSha256, matchedMemberId, seedStartedAtIso, seedStartedAtIso),
       );
       slotsInserted += 1;
-    } else if (prev.status !== "synced" || (matchedMemberId !== null && prev.memberId !== matchedMemberId)) {
+    } else {
+      // Always advance the observation watermark monotonically for every remote
+      // contact seen so an older concurrent prune cannot drop a live slot.
       slotStatements.push(
         db
           .prepare(
@@ -344,10 +346,10 @@ export async function seedResendInventory(
                  claim_token = NULL,
                  claim_expires_at = NULL,
                  member_id = COALESCE(?, member_id),
-                 updated_at = ?
+                 updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
              WHERE email_sha256 = ?`,
           )
-          .bind(matchedMemberId, seedStartedAtIso, contact.emailSha256),
+          .bind(matchedMemberId, seedStartedAtIso, seedStartedAtIso, contact.emailSha256),
       );
       slotsUpdated += 1;
     }
@@ -373,51 +375,65 @@ export async function seedResendInventory(
 
   let slotsPruned = 0;
   if (opts.pruneMissing === true && listed.complete === true && !opts.segmentId) {
-    const pruneCandidates: string[] = [];
-    const pruneStatements: ResendD1PreparedStatementLike[] = [];
+    // Pair each member reset with its conditional slot delete inside the same
+    // D1 batch chunk so a mid-run batch failure can never strand a member with
+    // resend_synced = 1 after its slot row disappears.
+    const maxOpsPerBatch = D1_BATCH_CHUNK_SIZE;
+    let currentStmts: ResendD1PreparedStatementLike[] = [];
+    const deleteResultIndices: number[] = [];
+
+    const flushPruneBatch = async (): Promise<void> => {
+      if (currentStmts.length === 0) return;
+      const results = await runStatementsBatched(db, currentStmts);
+      for (const idx of deleteResultIndices) {
+        if ((results[idx]?.meta?.changes ?? 0) > 0) slotsPruned += 1;
+      }
+      currentStmts = [];
+      deleteResultIndices.length = 0;
+    };
+
     for (const [hash, info] of preExisting.entries()) {
-      if (info.status === "synced" && info.updatedAt <= seedStartedAtIso && !remoteHashes.has(hash)) {
-        pruneCandidates.push(hash);
-        pruneStatements.push(
+      if (info.status !== "synced" || info.updatedAt > seedStartedAtIso || remoteHashes.has(hash)) {
+        continue;
+      }
+      const matched = useMemberTables ? memberByHash.get(hash) : undefined;
+      const needed = matched ? 2 : 1;
+      if (currentStmts.length > 0 && currentStmts.length + needed > maxOpsPerBatch) {
+        await flushPruneBatch();
+      }
+      if (matched) {
+        currentStmts.push(
           db
             .prepare(
-              "DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'synced' AND updated_at <= ?",
+              `UPDATE community_members
+               SET resend_synced = 0,
+                   resend_contact_id = NULL,
+                   resend_claim_token = NULL,
+                   resend_claim_expires_at = NULL,
+                   resend_slot_owner = NULL,
+                   resend_sync_status = CASE WHEN resend_sync_status = 'suppressed' THEN 'suppressed' ELSE 'pending' END,
+                   updated_at = ?
+               WHERE id = ?
+                 AND email_normalized = ?
+                 AND resend_synced = 1
+                 AND EXISTS (
+                   SELECT 1 FROM resend_contact_slots
+                   WHERE email_sha256 = ? AND status = 'synced' AND updated_at <= ?
+                 )`,
             )
-            .bind(hash, seedStartedAtIso),
+            .bind(seedStartedAtIso, matched.id, matched.emailNormalized, hash, seedStartedAtIso),
         );
       }
+      deleteResultIndices.push(currentStmts.length);
+      currentStmts.push(
+        db
+          .prepare(
+            "DELETE FROM resend_contact_slots WHERE email_sha256 = ? AND status = 'synced' AND updated_at <= ?",
+          )
+          .bind(hash, seedStartedAtIso),
+      );
     }
-    const pruneResults = await runStatementsBatched(db, pruneStatements);
-    const memberResetStatements: ResendD1PreparedStatementLike[] = [];
-    for (let i = 0; i < pruneResults.length; i += 1) {
-      if ((pruneResults[i]?.meta?.changes ?? 0) > 0) {
-        slotsPruned += 1;
-        if (useMemberTables) {
-          const hash = pruneCandidates[i];
-          const matched = hash ? memberByHash.get(hash) : undefined;
-          if (matched) {
-            memberResetStatements.push(
-              db
-                .prepare(
-                  `UPDATE community_members
-                   SET resend_synced = 0,
-                       resend_contact_id = NULL,
-                       resend_claim_token = NULL,
-                       resend_claim_expires_at = NULL,
-                       resend_slot_owner = NULL,
-                       resend_sync_status = CASE WHEN resend_sync_status = 'suppressed' THEN 'suppressed' ELSE 'pending' END,
-                       updated_at = ?
-                   WHERE id = ?
-                     AND email_normalized = ?
-                     AND resend_synced = 1`,
-                )
-                .bind(seedStartedAtIso, matched.id, matched.emailNormalized),
-            );
-          }
-        }
-      }
-    }
-    await runStatementsBatched(db, memberResetStatements);
+    await flushPruneBatch();
   }
 
   const snapshot = await getResendCapacitySnapshot(db, { contactCap, slotMode: opts.slotMode });
