@@ -18,6 +18,7 @@ npm install @colorado-startups/cloudflare-free-tier-guard
 | `@colorado-startups/cloudflare-free-tier-guard/resend` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppressions, RFC 5322 MIME builder |
 | `@colorado-startups/cloudflare-free-tier-guard/backup` | Configurable D1 + R2 backup Workflow, pre-write R2 caps, SHA-256 scratch restore drills |
 | `@colorado-startups/cloudflare-free-tier-guard/durable-objects` | SQLite Durable Object daily, storage, class, alarm cadence, and atomic `spend_counters` guards |
+| `@colorado-startups/cloudflare-free-tier-guard/artifacts` | Cloudflare Artifacts daily ops ratio weighting, storage/push/file/object/repo caps, naming guard, and atomic D1 ops ledger |
 | `@colorado-startups/cloudflare-free-tier-guard/link` | Standalone hibernating Durable Object WebSocket `/link` relay decoupled from auth via injected hooks |
 | `@colorado-startups/cloudflare-free-tier-guard/edge` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A `agent-card.json`, MCP Apps, `/link` relay |
 
@@ -184,7 +185,59 @@ export function guardAlarmAndRequest(storage: DurableObjectStorageLike): Respons
 }
 ```
 
-## 6. Hibernating Durable Object WebSocket `/link` Relay
+## 6. Cloudflare Artifacts Free-Tier Guard
+
+```ts
+import {
+  calculateArtifactsBilledOps,
+  createArtifactsBudgetExceededResponse,
+  evaluateArtifactsBudget,
+  reserveArtifactsD1Ops,
+  validateArtifactsIdentifier,
+} from "@colorado-startups/cloudflare-free-tier-guard/artifacts";
+
+export async function guardArtifactsPush(
+  db: D1Database,
+  namespace: string,
+  repo: string,
+  stats: { repoBytes: number; accountBytes: number; pushBytes: number; fileBytes: number; objectsInPush: number },
+): Promise<Response | null> {
+  if (!validateArtifactsIdentifier(namespace, "namespace").valid) {
+    return new Response("Invalid namespace", { status: 400 });
+  }
+  if (!validateArtifactsIdentifier(repo, "repo").valid) {
+    return new Response("Invalid repo", { status: 400 });
+  }
+
+  const billedOps = calculateArtifactsBilledOps({
+    standardOps: 1, // push
+    contentReads: 10, // billed as ceil(10 / 100) = 1
+    tokenOps: 1, // billed as ceil(1 / 5) = 1
+  });
+
+  const decision = evaluateArtifactsBudget({
+    usedOps: 0,
+    requestedOps: billedOps,
+    repoBytes: stats.repoBytes,
+    accountBytes: stats.accountBytes,
+    requestedStorageBytes: stats.pushBytes,
+    pushBytes: stats.pushBytes,
+    fileBytes: stats.fileBytes,
+    objectsInPush: stats.objectsInPush,
+  });
+  if (!decision.allowed) {
+    return createArtifactsBudgetExceededResponse(decision);
+  }
+
+  const reservation = await reserveArtifactsD1Ops(db, { billedOps });
+  if (!reservation.allowed) {
+    return createArtifactsBudgetExceededResponse(reservation);
+  }
+  return null;
+}
+```
+
+## 7. Hibernating Durable Object WebSocket `/link` Relay
 
 ```ts
 import {

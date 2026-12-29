@@ -29,6 +29,10 @@
       "types": "./dist/packages/durable-objects/index.d.ts",
       "default": "./dist/packages/durable-objects/index.js"
     },
+    "./artifacts": {
+      "types": "./dist/packages/artifacts/index.d.ts",
+      "default": "./dist/packages/artifacts/index.js"
+    },
     "./link": {
       "types": "./dist/packages/link/index.d.ts",
       "default": "./dist/packages/link/index.js"
