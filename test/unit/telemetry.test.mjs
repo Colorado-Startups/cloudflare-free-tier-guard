@@ -179,6 +179,10 @@ test("classifyBudgetSeverity and computeUtilizationPct handle exact boundaries w
   assert.equal(classifyBudgetSeverity(750, 1_000, { warnPct: 75, criticalPct: 95 }), "warn");
   assert.equal(classifyBudgetSeverity(755, 1_000, { warnPct: 75.5, criticalPct: 95 }), "warn");
   assert.equal(classifyBudgetSeverity(754, 1_000, { warnPct: 75.5, criticalPct: 95 }), "ok");
+  // Regression for IEEE-754 multiplication drift (80.18 * 100 === 8018.000000000001)
+  assert.equal(classifyBudgetSeverity(8_017, 10_000, { warnPct: 80.18, criticalPct: 95 }), "ok");
+  assert.equal(classifyBudgetSeverity(8_018, 10_000, { warnPct: 80.18, criticalPct: 95 }), "warn");
+  assert.equal(classifyBudgetSeverity(8_019, 10_000, { warnPct: 80.18, criticalPct: 95 }), "warn");
 
   assert.throws(() => normalizeBudgetThresholds({ warnPct: 0, criticalPct: 90 }), RangeError);
   assert.throws(() => normalizeBudgetThresholds({ warnPct: 90, criticalPct: 90 }), RangeError);
@@ -402,6 +406,16 @@ test("createFreeTierGuardMiddleware supports check-only meters, empty meters, an
   assert.equal(emptyRes.status, 200);
   assert.equal(db.batchCalls, 1);
 
+  // Exception thrown by handler on exempt route (meters: () => []) propagates instead of 503
+  const exemptBoom = new Error("exempt handler boom");
+  await assert.rejects(
+    () =>
+      emptyMw(() => {
+        throw exemptBoom;
+      })(new Request("https://example.org/exempt"), {}, createMockCtx()),
+    (err) => err === exemptBoom,
+  );
+
   // 101 response returned as-is
   const wsRes = { status: 101 };
   const passMw = createFreeTierGuardMiddleware({
@@ -448,7 +462,31 @@ test("createBudgetHealthHandler enforces auth gate, method checks, CORS safety, 
   // POST -> 405
   const postRes = await handler(new Request("https://example.org/health", { method: "POST" }), {});
   assert.equal(postRes.status, 405);
-  assert.equal(postRes.headers.get("Allow"), "GET, HEAD");
+  assert.equal(postRes.headers.get("Allow"), "GET, HEAD, OPTIONS");
+
+  // OPTIONS preflight with matching corsOrigin -> 204
+  const preflightOk = await handler(
+    new Request("https://example.org/health", {
+      method: "OPTIONS",
+      headers: { origin: "https://console.example.org" },
+    }),
+    {},
+  );
+  assert.equal(preflightOk.status, 204);
+  assert.equal(preflightOk.headers.get("Access-Control-Allow-Origin"), "https://console.example.org");
+  assert.equal(preflightOk.headers.get("Access-Control-Allow-Methods"), "GET, HEAD, OPTIONS");
+  assert.equal(preflightOk.headers.get("Access-Control-Allow-Headers"), "Authorization");
+  assert.equal(preflightOk.headers.get("Vary"), "Origin");
+
+  // OPTIONS preflight with unmatched origin -> 403
+  const preflightBad = await handler(
+    new Request("https://example.org/health", {
+      method: "OPTIONS",
+      headers: { origin: "https://evil.example.org" },
+    }),
+    {},
+  );
+  assert.equal(preflightBad.status, 403);
 
   // Unauthenticated -> 401
   const unauthRes = await handler(new Request("https://example.org/health"), {});

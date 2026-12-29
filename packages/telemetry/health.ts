@@ -124,11 +124,28 @@ export function createBudgetHealthHandler<Env = unknown>(
 
   return async (request: Request, env: Env): Promise<Response> => {
     const method = request.method.toUpperCase();
+    if (method === "OPTIONS" && corsOrigin !== undefined) {
+      const reqOrigin = request.headers.get("origin");
+      if (reqOrigin === corsOrigin) {
+        return applySecurityHeaders(
+          new Response(null, {
+            status: 204,
+            headers: {
+              "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+              "Access-Control-Allow-Headers": "Authorization",
+              "Access-Control-Max-Age": "600",
+            },
+          }),
+          securityOpts,
+        );
+      }
+      return jsonResponse({ ok: false, error: "origin_not_allowed" }, 403, {}, securityOpts);
+    }
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse(
         { ok: false, error: "method_not_allowed" },
         405,
-        { Allow: "GET, HEAD" },
+        { Allow: corsOrigin !== undefined ? "GET, HEAD, OPTIONS" : "GET, HEAD" },
         securityOpts,
       );
     }
@@ -149,7 +166,7 @@ export function createBudgetHealthHandler<Env = unknown>(
     }
 
     if (typeof authResult === "object" && authResult !== null) {
-      if (!authResult.ok) {
+      if (authResult.ok !== true) {
         const rawStatus = authResult.status;
         const status =
           typeof rawStatus === "number" &&

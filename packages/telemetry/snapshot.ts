@@ -300,15 +300,25 @@ export function normalizeBudgetThresholds(
   return { warnPct, criticalPct };
 }
 
+function decimalToRational(value: number): { numerator: bigint; denominator: bigint } {
+  const str = String(value).toLowerCase();
+  const [mantissa = "", expPart] = str.split("e");
+  const exponent = expPart ? Number.parseInt(expPart, 10) : 0;
+  const [intPart = "0", fracPart = ""] = mantissa.split(".");
+  const digits = `${intPart}${fracPart}`.replace(/^0+/, "") || "0";
+  const netExp = exponent - fracPart.length;
+  if (netExp >= 0) {
+    return { numerator: BigInt(digits) * 10n ** BigInt(netExp), denominator: 1n };
+  }
+  return { numerator: BigInt(digits), denominator: 10n ** BigInt(-netExp) };
+}
+
 function meetsPercentThreshold(used: number, cap: number, thresholdPct: number): boolean {
   if (Number.isSafeInteger(thresholdPct)) {
     return BigInt(used) * 100n >= BigInt(cap) * BigInt(thresholdPct);
   }
-  const scaled = thresholdPct * 100;
-  if (Number.isSafeInteger(scaled) && Math.round(scaled) === scaled) {
-    return BigInt(used) * 10_000n >= BigInt(cap) * BigInt(scaled);
-  }
-  return (used / cap) * 100 >= thresholdPct;
+  const { numerator, denominator } = decimalToRational(thresholdPct);
+  return BigInt(used) * 100n * denominator >= BigInt(cap) * numerator;
 }
 
 /**

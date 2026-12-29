@@ -409,7 +409,7 @@ export function createFreeTierGuardMiddleware<
     return async (request: Request, env: Env, ctx: Ctx): Promise<Response> => {
       let now: Date;
       let entries: MergedMeterReservation[];
-      let db: D1DatabaseLike;
+      let db: D1DatabaseLike | undefined;
 
       try {
         now = resolveTelemetryNow(options.now?.());
@@ -418,11 +418,17 @@ export function createFreeTierGuardMiddleware<
             ? await options.meters(request, env, ctx)
             : options.meters;
         entries = mergeReservations(rawMeters, now, defaultThresholds);
-        if (entries.length === 0) {
-          return await handler(request, env, ctx);
+        if (entries.length > 0) {
+          db = options.getDb(env);
         }
-        db = options.getDb(env);
       } catch {
+        return guardUnavailableResponse();
+      }
+
+      if (entries.length === 0) {
+        return handler(request, env, ctx);
+      }
+      if (!db) {
         return guardUnavailableResponse();
       }
 
