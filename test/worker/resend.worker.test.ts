@@ -2,6 +2,8 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL,
+  RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL,
   RESEND_GUARD_MIGRATION_SQL,
   RESEND_MEMBER_SYNC_SCHEMA_SQL,
   backfillMemberNormalizedEmails,
@@ -1633,5 +1635,47 @@ describe("internationalized email matching via email_normalized (#24)", () => {
       .bind(replacedHash)
       .first<{ n: number }>();
     expect(replacedAfter?.n).toBe(0);
+  });
+
+  it("Issue #55: applies LEDGER and OBSERVED ALTER migrations sequentially without duplicate column error", async () => {
+    const db = dbHandle();
+    await db.prepare("DROP TABLE IF EXISTS resend_contact_slots").run();
+    await execStatements(`
+      CREATE TABLE resend_contact_slots (
+        email_sha256 TEXT PRIMARY KEY,
+        status TEXT NOT NULL CHECK (status IN ('reserving', 'synced')),
+        claim_token TEXT,
+        claim_expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+
+    await execStatements(RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL);
+    await execStatements(RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL);
+
+    const cols = await db
+      .prepare("PRAGMA table_info(resend_contact_slots)")
+      .all<{ name: string }>();
+    const names = new Set((cols.results ?? []).map((c) => c.name));
+    expect(names.has("member_id")).toBe(true);
+    expect(names.has("remote_observed_at")).toBe(true);
+
+    const seeded = await seedResendInventory(db, TEST_ENV, {
+      slotMode: "standalone",
+      contactCap: 5,
+      now: new Date("2026-12-02T00:00:00.000Z"),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            object: "list",
+            has_more: false,
+            data: [{ id: "ct_mig", email: "mig@example.org", unsubscribed: false }],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(seeded.slotsInserted).toBe(1);
+    expect(seeded.totalTrackedSlots).toBe(1);
   });
 });

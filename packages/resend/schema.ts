@@ -34,7 +34,6 @@ CREATE INDEX IF NOT EXISTS idx_resend_contact_slots_member_id
  */
 export const RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL = `
 ALTER TABLE resend_contact_slots ADD COLUMN member_id TEXT;
-ALTER TABLE resend_contact_slots ADD COLUMN remote_observed_at TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_resend_contact_slots_member_id
   ON resend_contact_slots(member_id);

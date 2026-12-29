@@ -39,7 +39,7 @@ test("constants and SQL migrations match free-tier Resend contract", () => {
   assert.ok(RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("remote_observed_at TEXT"));
   assert.ok(!RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("REFERENCES community_members"));
   assert.ok(RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL.includes("ADD COLUMN member_id TEXT"));
-  assert.ok(RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL.includes("ADD COLUMN remote_observed_at TEXT"));
+  assert.ok(!RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL.includes("remote_observed_at"));
   assert.ok(RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL.includes("ADD COLUMN remote_observed_at TEXT"));
   assert.ok(RESEND_GUARD_MIGRATION_SQL.includes("email_suppressions"));
   assert.ok(RESEND_GUARD_MIGRATION_SQL.includes("resend_contact_slots"));
