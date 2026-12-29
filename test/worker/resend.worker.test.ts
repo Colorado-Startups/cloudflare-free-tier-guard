@@ -1208,12 +1208,13 @@ describe("internationalized email matching via email_normalized (#24)", () => {
     expect(queryCount).toBeLessThan(30);
   });
 
-  it("Issue #55: !prev conflict upsert preserves concurrent reservation and does not regress newer synced watermark", async () => {
+  it("Issue #55: !prev conflict upsert preserves concurrent reservation, records remote_observed_at, and promotes on GET 200 after HTTP 422", async () => {
     const db = dbHandle();
     const tSeed = new Date("2026-12-02T00:00:00.000Z");
     const tNewer = new Date("2026-12-02T00:00:10.000Z");
     const reserveEmail = "race-new@example.org";
     const newerEmail = "race-newer@example.org";
+    const thirdEmail = "race-third@example.org";
     const reserveHash = await emailSha256Hex(reserveEmail);
     const newerHash = await emailSha256Hex(newerEmail);
 
@@ -1241,7 +1242,10 @@ describe("internationalized email matching via email_normalized (#24)", () => {
             slotMode: "standalone",
             contactCap: 2,
             now: tSeed,
-            fetchImpl: async () => {
+            fetchImpl: async (_url, init) => {
+              if (init?.method === "GET") {
+                return new Response(JSON.stringify({ id: "ct_1" }), { status: 200 });
+              }
               addStarted();
               return await addResponsePromise;
             },
@@ -1271,120 +1275,236 @@ describe("internationalized email matching via email_normalized (#24)", () => {
       },
     });
 
-    // Only newerEmail matches the ON CONFLICT ... WHERE status = 'synced' clause.
-    expect(seeded.slotsInserted).toBe(1);
+    expect(seeded.slotsInserted).toBe(2);
     expect(seeded.slotsUpdated).toBe(0);
 
     const newerRow = await db
-      .prepare("SELECT status, updated_at FROM resend_contact_slots WHERE email_sha256 = ?")
+      .prepare("SELECT status, remote_observed_at, updated_at FROM resend_contact_slots WHERE email_sha256 = ?")
       .bind(newerHash)
-      .first<{ status: string; updated_at: string }>();
-    expect(newerRow).toEqual({ status: "synced", updated_at: tNewer.toISOString() });
+      .first<{ status: string; remote_observed_at: string | null; updated_at: string }>();
+    expect(newerRow).toEqual({
+      status: "synced",
+      remote_observed_at: tSeed.toISOString(),
+      updated_at: tNewer.toISOString(),
+    });
 
     const reservingRow = await db
-      .prepare("SELECT status, claim_token FROM resend_contact_slots WHERE email_sha256 = ?")
+      .prepare("SELECT status, claim_token, remote_observed_at FROM resend_contact_slots WHERE email_sha256 = ?")
       .bind(reserveHash)
-      .first<{ status: string; claim_token: string | null }>();
+      .first<{ status: string; claim_token: string | null; remote_observed_at: string | null }>();
     expect(reservingRow?.status).toBe("reserving");
     expect(reservingRow?.claim_token).toBeTruthy();
+    expect(reservingRow?.remote_observed_at).toBe(tSeed.toISOString());
 
+    // HTTP 422 rejects the add, GET 200 confirms the remote contact still exists:
+    // promote to 'synced' instead of deleting so capacity stays at 2/2.
     releaseAdd(new Response(JSON.stringify({ message: "Invalid email" }), { status: 422 }));
     const syncRes = await concurrentSyncPromise;
     expect(syncRes).toEqual({ status: "failed", outcome: "invalid" });
 
     const afterReject = await db
-      .prepare("SELECT COUNT(*) AS n FROM resend_contact_slots WHERE email_sha256 = ?")
+      .prepare("SELECT status, claim_token, claim_expires_at, remote_observed_at FROM resend_contact_slots WHERE email_sha256 = ?")
       .bind(reserveHash)
-      .first<{ n: number }>();
-    expect(afterReject?.n).toBe(0);
+      .first<{ status: string; claim_token: string | null; claim_expires_at: string | null; remote_observed_at: string | null }>();
+    expect(afterReject).toEqual({
+      status: "synced",
+      claim_token: null,
+      claim_expires_at: null,
+      remote_observed_at: tSeed.toISOString(),
+    });
+
+    const snap = await getResendCapacitySnapshot(db, { slotMode: "standalone", contactCap: 2 });
+    expect(snap.trackedSlots).toBe(2);
+    expect(snap.remainingBeforeCap).toBe(0);
+
+    const thirdRes = await syncSlotResendContactGuarded(
+      db,
+      TEST_ENV,
+      { email: thirdEmail },
+      {
+        slotMode: "standalone",
+        contactCap: 2,
+        now: tSeed,
+        fetchImpl: async () => {
+          throw new Error("should not call Resend when cap is full");
+        },
+      },
+    );
+    expect(thirdRes).toEqual({ status: "cap_deferred", outcome: null });
+  });
+
+  it("Issue #55: observed !prev reservation releases on GET 404 and retains fail-closed on GET 500 after HTTP 422", async () => {
+    const db = dbHandle();
+    const tSeed = new Date("2026-12-02T00:00:00.000Z");
+
+    const runObservedRejectCase = async (email: string, getStatus: 404 | 500) => {
+      const emailHash = await emailSha256Hex(email);
+      let addStarted!: () => void;
+      let releaseAdd!: (res: Response) => void;
+      const addStartedPromise = new Promise<void>((resolve) => {
+        addStarted = resolve;
+      });
+      const addResponsePromise = new Promise<Response>((resolve) => {
+        releaseAdd = resolve;
+      });
+
+      let syncPromise!: Promise<Awaited<ReturnType<typeof syncSlotResendContactGuarded>>>;
+      await seedResendInventory(db, TEST_ENV, {
+        slotMode: "standalone",
+        contactCap: 2,
+        now: tSeed,
+        fetchImpl: async () => {
+          syncPromise = syncSlotResendContactGuarded(
+            db,
+            TEST_ENV,
+            { email },
+            {
+              slotMode: "standalone",
+              contactCap: 2,
+              now: tSeed,
+              fetchImpl: async (_url, init) => {
+                if (init?.method === "GET") {
+                  return new Response(getStatus === 404 ? null : "{}", { status: getStatus });
+                }
+                addStarted();
+                return await addResponsePromise;
+              },
+            },
+          );
+          await addStartedPromise;
+          return new Response(
+            JSON.stringify({
+              object: "list",
+              has_more: false,
+              data: [{ id: "ct_obs", email, unsubscribed: false }],
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      releaseAdd(new Response(JSON.stringify({ message: "Unprocessable" }), { status: 422 }));
+      expect(await syncPromise).toEqual({ status: "failed", outcome: "invalid" });
+      return db
+        .prepare("SELECT status, claim_token, claim_expires_at, remote_observed_at FROM resend_contact_slots WHERE email_sha256 = ?")
+        .bind(emailHash)
+        .first<{ status: string; claim_token: string | null; claim_expires_at: string | null; remote_observed_at: string | null }>();
+    };
+
+    const deletedRow = await runObservedRejectCase("obs-404@example.org", 404);
+    expect(deletedRow).toBeNull();
+
+    const uncertainRow = await runObservedRejectCase("obs-500@example.org", 500);
+    expect(uncertainRow).toEqual({
+      status: "reserving",
+      claim_token: null,
+      claim_expires_at: null,
+      remote_observed_at: tSeed.toISOString(),
+    });
 
     const snap = await getResendCapacitySnapshot(db, { slotMode: "standalone", contactCap: 2 });
     expect(snap.trackedSlots).toBe(1);
     expect(snap.remainingBeforeCap).toBe(1);
   });
 
-  it("Issue #55: synced row deleted and replaced by new reservation mid-seed stays reserving and releases on HTTP 422", async () => {
+  it("Issue #55: synced row deleted and replaced mid-seed stays reserving, releases on GET 404, and promotes on GET 200", async () => {
     const db = dbHandle();
     const t0 = new Date("2026-12-01T00:00:00.000Z");
     const t1 = new Date("2026-12-02T00:00:00.000Z");
-    const email = "replace-synced@example.org";
-    const emailHash = await emailSha256Hex(email);
 
-    await db
-      .prepare(
-        "INSERT INTO resend_contact_slots (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at) VALUES (?, 'synced', NULL, NULL, NULL, ?, ?)",
-      )
-      .bind(emailHash, t0.toISOString(), t0.toISOString())
-      .run();
+    const runReplaceCase = async (email: string, getStatus: 200 | 404) => {
+      const emailHash = await emailSha256Hex(email);
+      await db
+        .prepare(
+          "INSERT INTO resend_contact_slots (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at) VALUES (?, 'synced', NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(emailHash, t0.toISOString(), t0.toISOString())
+        .run();
 
-    let addStarted!: () => void;
-    let releaseAdd!: (res: Response) => void;
-    const addStartedPromise = new Promise<void>((resolve) => {
-      addStarted = resolve;
-    });
-    const addResponsePromise = new Promise<Response>((resolve) => {
-      releaseAdd = resolve;
-    });
+      let addStarted!: () => void;
+      let releaseAdd!: (res: Response) => void;
+      const addStartedPromise = new Promise<void>((resolve) => {
+        addStarted = resolve;
+      });
+      const addResponsePromise = new Promise<Response>((resolve) => {
+        releaseAdd = resolve;
+      });
 
-    let replacementSyncPromise!: Promise<Awaited<ReturnType<typeof syncSlotResendContactGuarded>>>;
-    const seeded = await seedResendInventory(db, TEST_ENV, {
-      contactCap: 1,
-      now: t1,
-      fetchImpl: async () => {
-        // Operator deletes the synced contact and a concurrent sync reserves it again at the same timestamp t1.
-        const delRes = await deleteResendMemberContact(
-          db,
-          TEST_ENV,
-          { email },
-          {
-            now: t1,
-            fetchImpl: async () => new Response(JSON.stringify({ deleted: true }), { status: 200 }),
-          },
-        );
-        expect(delRes.confirmedDeleted).toBe(true);
-        expect(delRes.slotReleased).toBe(true);
-
-        replacementSyncPromise = syncSlotResendContactGuarded(
-          db,
-          TEST_ENV,
-          { email },
-          {
-            contactCap: 1,
-            now: t1,
-            fetchImpl: async () => {
-              addStarted();
-              return await addResponsePromise;
+      let replacementSyncPromise!: Promise<Awaited<ReturnType<typeof syncSlotResendContactGuarded>>>;
+      const seeded = await seedResendInventory(db, TEST_ENV, {
+        contactCap: 2,
+        now: t1,
+        fetchImpl: async () => {
+          const delRes = await deleteResendMemberContact(
+            db,
+            TEST_ENV,
+            { email },
+            {
+              now: t1,
+              fetchImpl: async () => new Response(JSON.stringify({ deleted: true }), { status: 200 }),
             },
-          },
-        );
-        await addStartedPromise;
+          );
+          expect(delRes.confirmedDeleted).toBe(true);
+          expect(delRes.slotReleased).toBe(true);
 
-        return new Response(
-          JSON.stringify({
-            object: "list",
-            has_more: false,
-            data: [{ id: "ct_old", email, unsubscribed: false }],
-          }),
-          { status: 200 },
-        );
-      },
+          replacementSyncPromise = syncSlotResendContactGuarded(
+            db,
+            TEST_ENV,
+            { email },
+            {
+              contactCap: 2,
+              now: t1,
+              fetchImpl: async (_url, init) => {
+                if (init?.method === "GET") {
+                  return new Response(getStatus === 404 ? null : JSON.stringify({ id: "ct_old" }), {
+                    status: getStatus,
+                  });
+                }
+                addStarted();
+                return await addResponsePromise;
+              },
+            },
+          );
+          await addStartedPromise;
+
+          return new Response(
+            JSON.stringify({
+              object: "list",
+              has_more: false,
+              data: [{ id: "ct_old", email, unsubscribed: false }],
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      expect(seeded.slotsUpdated).toBe(1);
+
+      const replacementRow = await db
+        .prepare("SELECT status, claim_token, remote_observed_at FROM resend_contact_slots WHERE email_sha256 = ?")
+        .bind(emailHash)
+        .first<{ status: string; claim_token: string | null; remote_observed_at: string | null }>();
+      expect(replacementRow?.status).toBe("reserving");
+      expect(replacementRow?.claim_token).toBeTruthy();
+      expect(replacementRow?.remote_observed_at).toBe(t1.toISOString());
+
+      releaseAdd(new Response(JSON.stringify({ message: "Unprocessable" }), { status: 422 }));
+      expect(await replacementSyncPromise).toEqual({ status: "failed", outcome: "invalid" });
+
+      return db
+        .prepare("SELECT status, claim_token FROM resend_contact_slots WHERE email_sha256 = ?")
+        .bind(emailHash)
+        .first<{ status: string; claim_token: string | null }>();
+    };
+
+    expect(await runReplaceCase("replace-404@example.org", 404)).toBeNull();
+    expect(await runReplaceCase("replace-200@example.org", 200)).toEqual({
+      status: "synced",
+      claim_token: null,
     });
 
-    expect(seeded.slotsUpdated).toBe(0);
-
-    const replacementRow = await db
-      .prepare("SELECT status, claim_token FROM resend_contact_slots WHERE email_sha256 = ?")
-      .bind(emailHash)
-      .first<{ status: string; claim_token: string | null }>();
-    expect(replacementRow?.status).toBe("reserving");
-    expect(replacementRow?.claim_token).toBeTruthy();
-
-    releaseAdd(new Response(JSON.stringify({ message: "Unprocessable" }), { status: 422 }));
-    const syncRes = await replacementSyncPromise;
-    expect(syncRes).toEqual({ status: "failed", outcome: "invalid" });
-
-    const snap = await getResendCapacitySnapshot(db, { contactCap: 1 });
-    expect(snap.trackedSlots).toBe(0);
+    const snap = await getResendCapacitySnapshot(db, { contactCap: 2 });
+    expect(snap.trackedSlots).toBe(1);
     expect(snap.remainingBeforeCap).toBe(1);
   });
 
@@ -1445,7 +1565,10 @@ describe("internationalized email matching via email_normalized (#24)", () => {
             slotMode: "standalone",
             contactCap: 5,
             now: t1,
-            fetchImpl: async () => {
+            fetchImpl: async (_url, init) => {
+              if (init?.method === "GET") {
+                return new Response(null, { status: 404 });
+              }
               addStarted();
               return await addResponsePromise;
             },
@@ -1468,35 +1591,38 @@ describe("internationalized email matching via email_normalized (#24)", () => {
       },
     });
 
-    expect(seeded.slotsUpdated).toBe(1);
+    expect(seeded.slotsUpdated).toBe(3);
 
     const staleRow = await db
-      .prepare("SELECT status, claim_token, claim_expires_at, updated_at FROM resend_contact_slots WHERE email_sha256 = ?")
+      .prepare("SELECT status, claim_token, claim_expires_at, remote_observed_at, updated_at FROM resend_contact_slots WHERE email_sha256 = ?")
       .bind(staleHash)
-      .first<{ status: string; claim_token: string | null; claim_expires_at: string | null; updated_at: string }>();
+      .first<{ status: string; claim_token: string | null; claim_expires_at: string | null; remote_observed_at: string | null; updated_at: string }>();
     expect(staleRow).toEqual({
       status: "synced",
       claim_token: null,
       claim_expires_at: null,
+      remote_observed_at: t1.toISOString(),
       updated_at: t1.toISOString(),
     });
 
     const activeRow = await db
-      .prepare("SELECT status, claim_token, claim_expires_at FROM resend_contact_slots WHERE email_sha256 = ?")
+      .prepare("SELECT status, claim_token, claim_expires_at, remote_observed_at FROM resend_contact_slots WHERE email_sha256 = ?")
       .bind(activeHash)
-      .first<{ status: string; claim_token: string | null; claim_expires_at: string | null }>();
+      .first<{ status: string; claim_token: string | null; claim_expires_at: string | null; remote_observed_at: string | null }>();
     expect(activeRow).toEqual({
       status: "reserving",
       claim_token: "active-tok",
       claim_expires_at: tActiveExpires.toISOString(),
+      remote_observed_at: t1.toISOString(),
     });
 
     const replacedRow = await db
-      .prepare("SELECT status, claim_token FROM resend_contact_slots WHERE email_sha256 = ?")
+      .prepare("SELECT status, claim_token, remote_observed_at FROM resend_contact_slots WHERE email_sha256 = ?")
       .bind(replacedHash)
-      .first<{ status: string; claim_token: string | null }>();
+      .first<{ status: string; claim_token: string | null; remote_observed_at: string | null }>();
     expect(replacedRow?.status).toBe("reserving");
     expect(replacedRow?.claim_token).toBeTruthy();
+    expect(replacedRow?.remote_observed_at).toBe(t1.toISOString());
 
     releaseAdd(new Response(JSON.stringify({ message: "Unprocessable" }), { status: 422 }));
     const syncRes = await replacementSyncPromise;
