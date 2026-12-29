@@ -7,6 +7,8 @@ import {
   DURABLE_OBJECT_DEFAULT_MEMORY_MB,
   DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS,
   DURABLE_OBJECT_SPEND_METERS,
+  DURABLE_OBJECT_SQL_LEDGER_READS,
+  DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER,
   canScheduleAlarm,
   createDurableObjectBudgetExceededResponse,
   ensureDurableObjectSpendCountersTable,
@@ -32,13 +34,13 @@ function createMockSqlStorage(options = {}) {
     }
     if (trimmed.startsWith("SELECT used FROM spend_counters")) {
       const [meter, period] = bindings;
-      const key = `${meter}\0${period}`;
+      const key = `${meter}\u0000${period}`;
       if (!rows.has(key)) return { toArray: () => [] };
       return { toArray: () => [{ used: rows.get(key) }] };
     }
     if (trimmed.startsWith("INSERT INTO spend_counters")) {
       const [meter, period, amount, cap] = bindings;
-      const key = `${meter}\0${period}`;
+      const key = `${meter}\u0000${period}`;
       const current = rows.get(key) ?? 0;
       if (current + amount > cap) return { toArray: () => [] };
       const next = current + amount;
@@ -108,6 +110,8 @@ test("CLOUDFLARE_FREE_TIER_LIMITS.durableObjects is deeply frozen with verified 
 
   assert.equal(DURABLE_OBJECT_DEFAULT_MEMORY_MB, 128);
   assert.equal(DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS, 60_000);
+  assert.equal(DURABLE_OBJECT_SQL_LEDGER_READS, 5);
+  assert.equal(DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER, 2);
   assert.equal(Object.isFrozen(DURABLE_OBJECT_SPEND_METERS), true);
 
   assert.throws(() => {
@@ -271,14 +275,14 @@ test("evaluateDurableObjectStorageGuard enforces byte and class caps", () => {
   );
 });
 
-test("canScheduleAlarm guards wall time, anti-storm interval, and daily cadence projections", () => {
+test("canScheduleAlarm guards wall time (clamped to 15 min), anti-storm interval, and daily cadence projections", () => {
   const ok = canScheduleAlarm({
-    intervalMs: 3_600_000, // hourly
+    intervalMs: 3_600_000,
     activeObjects: 10,
     estimatedDurationMsPerAlarm: 1_000,
     estimatedSqlRowsReadPerAlarm: 50,
     estimatedSqlRowsWrittenPerAlarm: 10,
-    now: FIXED_NOW, // 1h remaining -> 1 fire/object * 10 = 10 remaining, 240/day
+    now: FIXED_NOW,
   });
   assert.equal(ok.allowed, true);
   assert.equal(ok.status, 200);
@@ -293,6 +297,17 @@ test("canScheduleAlarm guards wall time, anti-storm interval, and daily cadence 
   assert.equal(wallOver.allowed, false);
   assert.equal(wallOver.breachedMetric, "alarm_wall_time");
 
+  // Caller override above 15 minutes is clamped to Cloudflare's hard platform timeout.
+  const clampedWallOver = canScheduleAlarm({
+    intervalMs: 3_600_000,
+    estimatedDurationMsPerAlarm: 900_001,
+    maxWallTimeMs: 1_800_000,
+    now: FIXED_NOW,
+  });
+  assert.equal(clampedWallOver.allowed, false);
+  assert.equal(clampedWallOver.status, 429);
+  assert.equal(clampedWallOver.breachedMetric, "alarm_wall_time");
+
   const storm = canScheduleAlarm({
     intervalMs: 30_000,
     estimatedDurationMsPerAlarm: 100,
@@ -302,10 +317,10 @@ test("canScheduleAlarm guards wall time, anti-storm interval, and daily cadence 
   assert.equal(storm.breachedMetric, "alarm_interval");
 
   const writesOver = canScheduleAlarm({
-    intervalMs: 60_000, // 60 fires remaining in 1h
-    activeObjects: 100, // 6,000 alarms remaining
+    intervalMs: 60_000,
+    activeObjects: 100,
     estimatedDurationMsPerAlarm: 100,
-    estimatedSqlRowsWrittenPerAlarm: 20, // 120,000 > 90,000 safe cap
+    estimatedSqlRowsWrittenPerAlarm: 20,
     now: FIXED_NOW,
   });
   assert.equal(writesOver.allowed, false);
@@ -341,19 +356,22 @@ test("createDurableObjectBudgetExceededResponse emits hardened 429 JSON with Ret
   assert.equal(body.resource, "durable_objects_requests");
 });
 
-test("reserveDurableObjectSqlBudget rolls back all writes on breach and checks databaseSize", () => {
+test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on breach, and enforces per-object + account caps", () => {
   const storage = createMockSqlStorage({ databaseSize: 1_000 });
   ensureDurableObjectSpendCountersTable(storage);
 
+  // 5 positive meters (requests, gbSeconds, rowsRead, rowsWritten, alarms) ->
+  // ledger reads = 5, ledger writes = 5 * 2 = 10.
   const ok = reserveDurableObjectSqlBudget(storage, {
     requests: 1,
     durationMs: 1_000, // 125 milli-GB-s
     sqlRowsRead: 50,
     sqlRowsWritten: 5,
     alarms: 1,
+    perObjectStorageBytesCap: 2_000,
     caps: {
       requestsPerDay: 10,
-      sqlRowsWrittenPerDay: 6,
+      sqlRowsWrittenPerDay: 20, // 15 used on first call
       alarmsPerDay: 2,
       storageBytesCap: 2_000,
     },
@@ -364,21 +382,22 @@ test("reserveDurableObjectSqlBudget rolls back all writes on breach and checks d
   assert.equal(ok.used.requests, 1);
   assert.equal(ok.used.gbSecondsMilli, 125);
   assert.equal(ok.used.gbSeconds, 0.125);
-  assert.equal(ok.used.sqlRowsRead, 50);
-  assert.equal(ok.used.sqlRowsWritten, 5);
+  assert.equal(ok.used.sqlRowsRead, 55); // 50 + 5 ledger reads
+  assert.equal(ok.used.sqlRowsWritten, 15); // 5 + 10 ledger writes
   assert.equal(ok.used.alarms, 1);
   assert.equal(ok.used.databaseSizeBytes, 1_000);
 
-  // Breach sql_rows_written -> zero meters advance.
+  // Second call needs 12 writes (2 app + 10 ledger): 15 + 12 = 27 > 20 -> rolled back.
   const denied = reserveDurableObjectSqlBudget(storage, {
     requests: 1,
     durationMs: 1_000,
     sqlRowsRead: 10,
-    sqlRowsWritten: 2, // 5 + 2 > 6
+    sqlRowsWritten: 2,
     alarms: 1,
+    perObjectStorageBytesCap: 2_000,
     caps: {
       requestsPerDay: 10,
-      sqlRowsWrittenPerDay: 6,
+      sqlRowsWrittenPerDay: 20,
       alarmsPerDay: 2,
       storageBytesCap: 2_000,
     },
@@ -390,23 +409,53 @@ test("reserveDurableObjectSqlBudget rolls back all writes on breach and checks d
   assert.equal(denied.retryAfterSeconds, 3_600);
   assert.deepEqual(denied.used, ok.used);
 
-  // Breach storageBytesCap via databaseSize + requestedStorageBytes.
+  // Breach perObjectStorageBytesCap via databaseSize + requestedStorageBytes.
   const storageDenied = reserveDurableObjectSqlBudget(storage, {
     requests: 1,
     requestedStorageBytes: 1_001, // 1000 + 1001 > 2000
-    caps: { storageBytesCap: 2_000 },
+    perObjectStorageBytesCap: 2_000,
+    caps: { storageBytesCap: 4_500_000_000 },
     now: FIXED_NOW,
   });
   assert.equal(storageDenied.allowed, false);
   assert.equal(storageDenied.breachedMetric, "storage_bytes");
   assert.deepEqual(getDurableObjectSqlUsage(storage, FIXED_NOW), ok.used);
 
+  // Multi-object account-wide storage check: two 2 GB objects + third growing 900 MB -> 1.1 GB blocked.
+  const thirdDo = createMockSqlStorage({ databaseSize: 900_000_000 });
+  const accountDenied = reserveDurableObjectSqlBudget(thirdDo, {
+    requests: 1,
+    requestedStorageBytes: 200_000_000,
+    perObjectStorageBytesCap: 2_000_000_000, // fits per-object
+    otherObjectsStoredBytes: 4_000_000_000, // 4.0 + 0.9 + 0.2 = 5.1 GB > 4.5 GB account cap
+    now: FIXED_NOW,
+  });
+  assert.equal(accountDenied.allowed, false);
+  assert.equal(accountDenied.breachedMetric, "storage_bytes");
+  assert.equal(getDurableObjectSqlUsage(thirdDo, FIXED_NOW).requests, 0);
+
+  // Missing or > 5 GB perObjectStorageBytesCap fails closed with RangeError.
+  assert.throws(
+    () => reserveDurableObjectSqlBudget(storage, { requests: 1, now: FIXED_NOW }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      reserveDurableObjectSqlBudget(storage, {
+        requests: 1,
+        perObjectStorageBytesCap: CLOUDFLARE_FREE_TIER_LIMITS.durableObjects.storageBytesLimit + 1,
+        now: FIXED_NOW,
+      }),
+    RangeError,
+  );
+
   // Works identically without transactionSync.
   const noTx = createMockSqlStorage({ withTransactions: false });
   const noTxDenied = reserveDurableObjectSqlBudget(noTx, {
     requests: 1,
-    sqlRowsWritten: 10,
-    caps: { sqlRowsWrittenPerDay: 5 },
+    sqlRowsWritten: 1,
+    perObjectStorageBytesCap: 45_000_000,
+    caps: { sqlRowsWrittenPerDay: 5 }, // needs 1 + 6 = 7
     now: FIXED_NOW,
   });
   assert.equal(noTxDenied.allowed, false);
@@ -414,13 +463,18 @@ test("reserveDurableObjectSqlBudget rolls back all writes on breach and checks d
 
   // Mutually exclusive durationMs and gbSeconds.
   assert.throws(
-    () => reserveDurableObjectSqlBudget(storage, { durationMs: 100, gbSeconds: 0.1 }),
+    () =>
+      reserveDurableObjectSqlBudget(storage, {
+        durationMs: 100,
+        gbSeconds: 0.1,
+        perObjectStorageBytesCap: 45_000_000,
+      }),
     RangeError,
   );
 });
 
 test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, uncapped alarm overflow, and D1 alarm/storage checks", async () => {
-  // 2007 milli-GB-s exact boundary (2007 / 1000 * 1000 floats to 2006.9999999999998 or 2007.0000000000002 in JS).
+  // 2007 milli-GB-s exact boundary (avoids float roundtrip drift to 2008).
   const exactAlarm = canScheduleAlarm({
     intervalMs: 3_600_000,
     activeObjects: 1,
@@ -431,12 +485,12 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
   assert.equal(exactAlarm.allowed, true);
   assert.equal(exactAlarm.status, 200);
 
-  // Missing databaseSize still enforces storageBytesCap against requestedStorageBytes.
+  // Missing databaseSize still enforces perObjectStorageBytesCap against requestedStorageBytes.
   const noSizeStorage = createMockSqlStorage({ databaseSize: undefined });
   const sizeDenied = reserveDurableObjectSqlBudget(noSizeStorage, {
     requests: 1,
     requestedStorageBytes: 1_001,
-    caps: { storageBytesCap: 1_000 },
+    perObjectStorageBytesCap: 1_000,
     now: FIXED_NOW,
   });
   assert.equal(sizeDenied.allowed, false);
@@ -454,6 +508,7 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
       reserveDurableObjectSqlBudget(noTxOverflow, {
         requests: 1,
         alarms: 1,
+        perObjectStorageBytesCap: 45_000_000,
         now: FIXED_NOW,
       }),
     RangeError,

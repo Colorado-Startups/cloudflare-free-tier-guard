@@ -10,7 +10,7 @@ import {
   ensureDurableObjectSpendCountersTable,
   getDurableObjectSqlUsage,
   reserveDurableObjectSqlBudget,
-  type DurableObjectReservationInput,
+  type DurableObjectSqlReservationInput,
 } from "../../packages/durable-objects/index.ts";
 
 export interface GuardTestEnv {
@@ -33,10 +33,10 @@ export class GuardTestDurableObject {
       return Response.json(usage);
     }
     if (url.pathname === "/reserve" && request.method === "POST") {
-      const body = (await request.json()) as Omit<DurableObjectReservationInput, "now"> & {
+      const body = (await request.json()) as Omit<DurableObjectSqlReservationInput, "now"> & {
         now?: string;
       };
-      const input: DurableObjectReservationInput = {
+      const input: DurableObjectSqlReservationInput = {
         ...body,
         now: body.now ? new Date(body.now) : undefined,
       };

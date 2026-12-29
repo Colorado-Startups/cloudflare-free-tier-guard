@@ -170,7 +170,10 @@ export function guardAlarmAndRequest(storage: DurableObjectStorageLike): Respons
     durationMs: 250,
     sqlRowsRead: 10,
     sqlRowsWritten: 2,
-    // storage.sql.databaseSize is per-DO; storageBytesCap defaults to the 4.5 GB account-wide safe cap.
+    // Explicit per-DO allocation (45 MB allows up to 100 objects inside the 4.5 GB account cap).
+    // Pass otherObjectsStoredBytes for shared account coordination, or use reserveDurableObjectD1Budget()
+    // to keep ledger writes off the DO SQLite quota.
+    perObjectStorageBytesCap: 45_000_000,
   });
   if (!reservation.allowed) {
     return createDurableObjectBudgetExceededResponse(reservation);

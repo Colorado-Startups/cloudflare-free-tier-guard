@@ -22,6 +22,10 @@ const MILLI = 1_000;
 
 export const DURABLE_OBJECT_DEFAULT_MEMORY_MB = DO_LIMITS.memoryMb;
 export const DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS = DO_LIMITS.minAlarmIntervalMs;
+/** Conservative worst-case SQLite row writes per `spend_counters` upsert (row + PK autoindex). */
+export const DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER = 2;
+/** Number of `SELECT` counter lookups performed by `reserveDurableObjectSqlBudget` before writing. */
+export const DURABLE_OBJECT_SQL_LEDGER_READS = 5;
 
 export const DURABLE_OBJECT_SPEND_METERS = Object.freeze({
   requests: "do_requests",
@@ -184,6 +188,25 @@ export interface DurableObjectReservationInput {
   readonly alarms?: number | undefined;
   readonly requestedStorageBytes?: number | undefined;
   readonly caps?: DurableObjectUsageCaps | undefined;
+  readonly now?: Date | undefined;
+}
+
+export interface DurableObjectSqlReservationInput extends DurableObjectReservationInput {
+  /** Mandatory explicit per-object SQLite storage cap (must be <= 5 GB platform limit). */
+  readonly perObjectStorageBytesCap: number;
+  /** Optional known storage bytes held by all other Durable Objects in the account. */
+  readonly otherObjectsStoredBytes?: number | undefined;
+}
+
+export interface DurableObjectD1ReservationInput {
+  readonly requests?: number | undefined;
+  readonly durationMs?: number | undefined;
+  readonly memoryMb?: number | undefined;
+  readonly gbSeconds?: number | undefined;
+  readonly sqlRowsRead?: number | undefined;
+  readonly sqlRowsWritten?: number | undefined;
+  readonly alarms?: number | undefined;
+  readonly caps?: Omit<DurableObjectUsageCaps, "storageBytesCap"> | undefined;
   readonly now?: Date | undefined;
 }
 
@@ -550,9 +573,10 @@ export function canScheduleAlarm(
     input.minIntervalMs ?? DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS,
     "minIntervalMs",
   );
-  const maxWallTimeMs = assertPositiveSafeInteger(
-    input.maxWallTimeMs ?? DO_LIMITS.alarmWallTimeSecondsMax * MILLI,
-    "maxWallTimeMs",
+  const platformMaxWallTimeMs = DO_LIMITS.alarmWallTimeSecondsMax * MILLI;
+  const maxWallTimeMs = Math.min(
+    platformMaxWallTimeMs,
+    assertPositiveSafeInteger(input.maxWallTimeMs ?? platformMaxWallTimeMs, "maxWallTimeMs"),
   );
   const now = resolveNow(input.now);
 
@@ -823,19 +847,60 @@ class SqlBudgetAbort extends Error {
  */
 export function reserveDurableObjectSqlBudget(
   storage: DurableObjectStorageLike,
-  input: DurableObjectReservationInput,
+  input: DurableObjectSqlReservationInput,
 ): DurableObjectSqlReservationResult {
   const req = normalizeReservation(input);
+  const perObjectStorageBytesCap = assertNonNegativeSafeInteger(
+    input.perObjectStorageBytesCap,
+    "perObjectStorageBytesCap",
+  );
+  if (perObjectStorageBytesCap > DO_LIMITS.storageBytesLimit) {
+    throw new RangeError(
+      `perObjectStorageBytesCap must not exceed ${DO_LIMITS.storageBytesLimit} bytes`,
+    );
+  }
+  const otherObjectsStoredBytes = assertNonNegativeSafeInteger(
+    input.otherObjectsStoredBytes ?? 0,
+    "otherObjectsStoredBytes",
+  );
   ensureDurableObjectSpendCountersTable(storage);
+
+  const hasAnyMeter =
+    req.requests > 0 ||
+    req.gbSecondsMilli > 0 ||
+    req.sqlRowsRead > 0 ||
+    req.sqlRowsWritten > 0 ||
+    req.alarms > 0;
+  const extraMeters =
+    (req.requests > 0 ? 1 : 0) + (req.gbSecondsMilli > 0 ? 1 : 0) + (req.alarms > 0 ? 1 : 0);
+  const totalUpserts = hasAnyMeter ? extraMeters + 2 : 0; // +2 for sql_rows_read and sql_rows_written
+  const effectiveRowsRead = hasAnyMeter
+    ? assertSafeSum(req.sqlRowsRead, DURABLE_OBJECT_SQL_LEDGER_READS, "sqlRowsRead + ledgerReads")
+    : 0;
+  const effectiveRowsWritten = hasAnyMeter
+    ? assertSafeSum(
+        req.sqlRowsWritten,
+        totalUpserts * DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER,
+        "sqlRowsWritten + ledgerWrites",
+      )
+    : 0;
 
   const runAttempt = (): DurableObjectSqlUsage => {
     const current = readSnapshotFromSql(storage.sql, req.period);
 
+    const objectProjectedBytes = assertSafeSum(
+      current.databaseSizeBytes ?? 0,
+      req.requestedStorageBytes,
+      "databaseSizeBytes + requestedStorageBytes",
+    );
+    if (objectProjectedBytes > perObjectStorageBytesCap) {
+      throw new SqlBudgetAbort("storage_bytes");
+    }
     if (
       assertSafeSum(
-        current.databaseSizeBytes ?? 0,
-        req.requestedStorageBytes,
-        "databaseSizeBytes + requestedStorageBytes",
+        otherObjectsStoredBytes,
+        objectProjectedBytes,
+        "accountStoredBytes + requestedStorageBytes",
       ) > req.storageBytesCap
     ) {
       throw new SqlBudgetAbort("storage_bytes");
@@ -869,14 +934,14 @@ export function reserveDurableObjectSqlBudget(
         metric: "sql_rows_read",
         meter: DURABLE_OBJECT_SPEND_METERS.sqlRowsRead,
         used: current.sqlRowsRead,
-        amount: req.sqlRowsRead,
+        amount: effectiveRowsRead,
         cap: req.sqlRowsReadCap,
       },
       {
         metric: "sql_rows_written",
         meter: DURABLE_OBJECT_SPEND_METERS.sqlRowsWritten,
         used: current.sqlRowsWritten,
-        amount: req.sqlRowsWritten,
+        amount: effectiveRowsWritten,
         cap: req.sqlRowsWrittenCap,
       },
       ...(req.alarmsCap !== null
@@ -924,24 +989,24 @@ export function reserveDurableObjectSqlBudget(
     if (nextGbMilli === null) throw new SqlBudgetAbort("gb_seconds");
 
     const nextRowsRead =
-      req.sqlRowsRead > 0
+      effectiveRowsRead > 0
         ? upsertSqlCounter(
             storage.sql,
             DURABLE_OBJECT_SPEND_METERS.sqlRowsRead,
             req.period,
-            req.sqlRowsRead,
+            effectiveRowsRead,
             req.sqlRowsReadCap,
           )
         : current.sqlRowsRead;
     if (nextRowsRead === null) throw new SqlBudgetAbort("sql_rows_read");
 
     const nextRowsWritten =
-      req.sqlRowsWritten > 0
+      effectiveRowsWritten > 0
         ? upsertSqlCounter(
             storage.sql,
             DURABLE_OBJECT_SPEND_METERS.sqlRowsWritten,
             req.period,
-            req.sqlRowsWritten,
+            effectiveRowsWritten,
             req.sqlRowsWrittenCap,
           )
         : current.sqlRowsWritten;
@@ -1005,9 +1070,9 @@ export function reserveDurableObjectSqlBudget(
  */
 export async function reserveDurableObjectD1Budget(
   db: D1DatabaseLike,
-  input: DurableObjectReservationInput,
+  input: DurableObjectD1ReservationInput,
 ): Promise<DurableObjectD1ReservationResult> {
-  const req = normalizeReservation(input);
+  const req = normalizeReservation(input as DurableObjectReservationInput);
   if (req.requestedStorageBytes > 0) {
     throw new RangeError(
       "reserveDurableObjectD1Budget does not track storage bytes; use evaluateDurableObjectStorageGuard or reserveDurableObjectSqlBudget",

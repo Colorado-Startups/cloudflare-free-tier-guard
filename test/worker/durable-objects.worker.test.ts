@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import {
   DO_SPEND_COUNTERS_MIGRATION_SQL,
   DURABLE_OBJECT_SPEND_METERS,
+  DURABLE_OBJECT_SQL_LEDGER_READS,
+  DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER,
   reserveDurableObjectD1Budget,
   type DurableObjectSqlReservationResult,
   type DurableObjectSqlUsage,
@@ -15,6 +17,7 @@ interface TestBindings {
 }
 
 const FIXED_NOW = new Date("2026-12-28T23:30:00.000Z"); // 1800s until UTC midnight
+const PER_DO_CAP = 45_000_000;
 
 describe("Durable Objects free-tier guard in workerd", () => {
   it("enforces atomic multi-meter D1 reservations with zero leaked rows on breach", async () => {
@@ -82,11 +85,16 @@ describe("Durable Objects free-tier guard in workerd", () => {
     expect(writeRow?.used).toBe(8);
   });
 
-  it("runs atomic spend_counters reservations inside a real SQLite Durable Object", async () => {
+  it("runs atomic spend_counters reservations with ledger read/write accounting inside a real SQLite Durable Object", async () => {
     const resetRes = await SELF.fetch("https://example.test/do/reset?name=cfg7-test", {
       method: "POST",
     });
     expect(resetRes.status).toBe(200);
+
+    // 5 upserts (requests, gbSeconds, rowsRead, rowsWritten, alarms):
+    // ledger reads = 5, ledger writes = 5 * 2 = 10 -> charged reads = 30, writes = 14.
+    const expectedReads = 25 + DURABLE_OBJECT_SQL_LEDGER_READS;
+    const expectedWrites = 4 + 5 * DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER;
 
     const okRes = await SELF.fetch("https://example.test/do/reserve?name=cfg7-test", {
       method: "POST",
@@ -97,9 +105,10 @@ describe("Durable Objects free-tier guard in workerd", () => {
         sqlRowsRead: 25,
         sqlRowsWritten: 4,
         alarms: 1,
+        perObjectStorageBytesCap: PER_DO_CAP,
         caps: {
           requestsPerDay: 5,
-          sqlRowsWrittenPerDay: 6,
+          sqlRowsWrittenPerDay: 20,
           alarmsPerDay: 2,
         },
         now: FIXED_NOW.toISOString(),
@@ -110,23 +119,25 @@ describe("Durable Objects free-tier guard in workerd", () => {
     expect(okBody.allowed).toBe(true);
     expect(okBody.used.requests).toBe(1);
     expect(okBody.used.gbSecondsMilli).toBe(125);
-    expect(okBody.used.sqlRowsRead).toBe(25);
-    expect(okBody.used.sqlRowsWritten).toBe(4);
+    expect(okBody.used.sqlRowsRead).toBe(expectedReads);
+    expect(okBody.used.sqlRowsWritten).toBe(expectedWrites);
     expect(okBody.used.alarms).toBe(1);
     expect(okBody.used.databaseSizeBytes).toBeGreaterThan(0);
 
+    // Adoption recipe shape (requests, durationMs, sqlRowsRead, sqlRowsWritten = 4 upserts):
+    // ledger writes = 8 + 2 app = 10 -> 14 + 10 = 24 > 20 cap (even though 14 + 2 = 16 would fit).
     const deniedRes = await SELF.fetch("https://example.test/do/reserve?name=cfg7-test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        requests: 2,
-        durationMs: 2_000,
-        sqlRowsRead: 100,
-        sqlRowsWritten: 5, // 4 + 5 > 6
-        alarms: 1,
+        requests: 1,
+        durationMs: 250,
+        sqlRowsRead: 10,
+        sqlRowsWritten: 2,
+        perObjectStorageBytesCap: PER_DO_CAP,
         caps: {
           requestsPerDay: 5,
-          sqlRowsWrittenPerDay: 6,
+          sqlRowsWrittenPerDay: 20,
           alarmsPerDay: 2,
         },
         now: FIXED_NOW.toISOString(),
@@ -145,8 +156,8 @@ describe("Durable Objects free-tier guard in workerd", () => {
     const usage = (await usageRes.json()) as DurableObjectSqlUsage;
     expect(usage.requests).toBe(1);
     expect(usage.gbSecondsMilli).toBe(125);
-    expect(usage.sqlRowsRead).toBe(25);
-    expect(usage.sqlRowsWritten).toBe(4);
+    expect(usage.sqlRowsRead).toBe(expectedReads);
+    expect(usage.sqlRowsWritten).toBe(expectedWrites);
     expect(usage.alarms).toBe(1);
   });
 });
