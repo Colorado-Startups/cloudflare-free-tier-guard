@@ -261,15 +261,38 @@ export async function seedResendInventory(
   const useMemberTables = await resolveUseMemberTables(db, opts.slotMode);
 
   // Snapshot existing rows BEFORE listing Resend so rows created or promoted
-  // while pagination is in flight are never erroneously pruned.
+  // while pagination is in flight are never erroneously pruned or regressed.
   const preExistingRows = await db
-    .prepare("SELECT email_sha256, status, member_id, updated_at FROM resend_contact_slots")
-    .all<{ email_sha256: string; status: string; member_id: string | null; updated_at: string }>();
-  const preExisting = new Map<string, { status: string; memberId: string | null; updatedAt: string }>();
+    .prepare(
+      "SELECT email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at FROM resend_contact_slots",
+    )
+    .all<{
+      email_sha256: string;
+      status: string;
+      claim_token: string | null;
+      claim_expires_at: string | null;
+      member_id: string | null;
+      created_at: string;
+      updated_at: string;
+    }>();
+  const preExisting = new Map<
+    string,
+    {
+      status: string;
+      claimToken: string | null;
+      claimExpiresAt: string | null;
+      memberId: string | null;
+      createdAt: string;
+      updatedAt: string;
+    }
+  >();
   for (const row of preExistingRows.results ?? []) {
     preExisting.set(row.email_sha256, {
       status: row.status,
+      claimToken: row.claim_token,
+      claimExpiresAt: row.claim_expires_at,
       memberId: row.member_id,
+      createdAt: row.created_at,
       updatedAt: row.updated_at,
     });
   }
@@ -310,15 +333,15 @@ export async function seedResendInventory(
 
   const remoteHashes = new Set<string>();
   const slotStatements: ResendD1PreparedStatementLike[] = [];
+  const slotOpKinds: Array<"insert" | "update"> = [];
   const suppressionStatements: ResendD1PreparedStatementLike[] = [];
-  let slotsInserted = 0;
-  let slotsUpdated = 0;
 
   for (const contact of listed.contacts) {
     remoteHashes.add(contact.emailSha256);
     const matchedMemberId = memberByHash.get(contact.emailSha256)?.id ?? null;
     const prev = preExisting.get(contact.emailSha256);
     if (!prev) {
+      // Never overwrite a concurrent 'reserving' row or regress updated_at.
       slotStatements.push(
         db
           .prepare(
@@ -326,18 +349,34 @@ export async function seedResendInventory(
                (email_sha256, status, claim_token, claim_expires_at, member_id, created_at, updated_at)
              VALUES (?, 'synced', NULL, NULL, ?, ?, ?)
              ON CONFLICT(email_sha256) DO UPDATE SET
-               status = 'synced',
-               claim_token = NULL,
-               claim_expires_at = NULL,
                member_id = COALESCE(excluded.member_id, resend_contact_slots.member_id),
-               updated_at = excluded.updated_at`,
+               updated_at = CASE
+                 WHEN resend_contact_slots.updated_at < excluded.updated_at THEN excluded.updated_at
+                 ELSE resend_contact_slots.updated_at
+               END
+             WHERE resend_contact_slots.status = 'synced'`,
           )
           .bind(contact.emailSha256, matchedMemberId, seedStartedAtIso, seedStartedAtIso),
       );
-      slotsInserted += 1;
+      slotOpKinds.push("insert");
+    } else if (prev.status === "synced") {
+      // Watermark-and-link-only update: never touch status, claim_token, or
+      // claim_expires_at so a deleted-and-replaced 'reserving' row stays intact.
+      slotStatements.push(
+        db
+          .prepare(
+            `UPDATE resend_contact_slots
+             SET member_id = COALESCE(?, member_id),
+                 updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+             WHERE email_sha256 = ?
+               AND status = 'synced'`,
+          )
+          .bind(matchedMemberId, seedStartedAtIso, seedStartedAtIso, contact.emailSha256),
+      );
+      slotOpKinds.push("update");
     } else {
-      // Always advance the observation watermark monotonically for every remote
-      // contact seen so an older concurrent prune cannot drop a live slot.
+      // Promote only the exact observed non-active 'reserving' slot version, or
+      // advance the watermark if it has already been promoted to 'synced'.
       slotStatements.push(
         db
           .prepare(
@@ -347,11 +386,34 @@ export async function seedResendInventory(
                  claim_expires_at = NULL,
                  member_id = COALESCE(?, member_id),
                  updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
-             WHERE email_sha256 = ?`,
+             WHERE email_sha256 = ?
+               AND (
+                 status = 'synced'
+                 OR (
+                   status = 'reserving'
+                   AND created_at = ?
+                   AND updated_at = ?
+                   AND claim_token IS ?
+                   AND claim_expires_at IS ?
+                   AND updated_at <= ?
+                   AND (claim_expires_at IS NULL OR claim_expires_at <= ?)
+                 )
+               )`,
           )
-          .bind(matchedMemberId, seedStartedAtIso, seedStartedAtIso, contact.emailSha256),
+          .bind(
+            matchedMemberId,
+            seedStartedAtIso,
+            seedStartedAtIso,
+            contact.emailSha256,
+            prev.createdAt,
+            prev.updatedAt,
+            prev.claimToken,
+            prev.claimExpiresAt,
+            seedStartedAtIso,
+            seedStartedAtIso,
+          ),
       );
-      slotsUpdated += 1;
+      slotOpKinds.push("update");
     }
 
     if (contact.unsubscribed && recordUnsubscribed) {
@@ -366,7 +428,15 @@ export async function seedResendInventory(
     }
   }
 
-  await runStatementsBatched(db, slotStatements);
+  const slotResults = await runStatementsBatched(db, slotStatements);
+  let slotsInserted = 0;
+  let slotsUpdated = 0;
+  for (let i = 0; i < slotResults.length; i += 1) {
+    if ((slotResults[i]?.meta?.changes ?? 0) > 0) {
+      if (slotOpKinds[i] === "insert") slotsInserted += 1;
+      else slotsUpdated += 1;
+    }
+  }
   const supResults = await runStatementsBatched(db, suppressionStatements);
   let suppressionsRecorded = 0;
   for (const supRes of supResults) {

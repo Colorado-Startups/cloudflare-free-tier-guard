@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Monotonic `seedResendInventory()` Upsert & Replacement-Reservation Guards (`./resend`, [#55](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/issues/55))**: Guarded the `!prev` conflict upsert to only advance `synced` rows monotonically without touching concurrent `'reserving'` rows, narrowed `synced` refreshes to watermark-and-link-only updates (`WHERE status = 'synced'`), version-guarded `'reserving'` promotions against `created_at`, `updated_at`, `claim_token`, `claim_expires_at`, and lease expiry, and counted `slotsInserted`/`slotsUpdated` from actual D1 row changes.
 - **Durable Object SQL Ledger Headroom & Mandatory `transactionSync` (`./durable-objects`, [#53](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/issues/53))**: `reserveDurableObjectSqlBudget()` now enforces a configurable pre-flight SQLite page headroom bound (`DURABLE_OBJECT_SQL_LEDGER_PAGE_HEADROOM_BYTES = 8_192`, `2 x 4 KiB` pages) before issuing ledger upserts so near-cap denials perform zero billed SQLite writes, and requires `storage.transactionSync` at both compile time and runtime (splitting read-only/DDL helpers onto `DurableObjectSqlOnlyStorageLike`) so post-write `databaseSize` breaches always roll back atomically.
 
 ## [0.1.2] - 2026-12-28
