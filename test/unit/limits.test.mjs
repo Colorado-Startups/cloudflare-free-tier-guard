@@ -29,10 +29,89 @@ test("CLOUDFLARE_FREE_TIER_LIMITS and RESEND_FREE_TIER_LIMITS are deeply frozen"
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.workersAi), true);
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.workers), true);
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.d1), true);
+  assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.kv), true);
+  assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.workflows), true);
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.r2), true);
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.durableObjects), true);
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.artifacts), true);
   assert.equal(Object.isFrozen(RESEND_FREE_TIER_LIMITS), true);
+
+  // Backwards-compatible workers & d1 fields plus CFG-9 additions
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.requestsPerDay, 100_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.requestsPerDaySafeCap, 90_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.cpuMsPerInvocation, 10);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.cronTriggersPerAccountLimit, 5);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.cronTriggersPerAccountSafeCap, 4);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.workersPerAccountLimit, 100);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.workersPerAccountSafeCap, 90);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.staticAssetsPerVersionLimit, 20_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.staticAssetsPerVersionSafeCap, 18_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.resetUtc, "00:00");
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.quotaExceededStatus, 429);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.costUsd, 0);
+
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.storageGb, 5);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.storageGbSafeCap, 4.5);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.accountStorageBytesLimit, 5_000_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.accountStorageBytesSafeCap, 4_500_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.maxDatabaseMbLimit, 500);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.maxDatabaseMbSafeCap, 450);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.maxDatabaseBytesLimit, 500_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.maxDatabaseBytesSafeCap, 450_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.databasesPerAccountLimit, 10);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.databasesPerAccountSafeCap, 9);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.rowsReadPerDay, 5_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.rowsReadPerDaySafeCap, 4_500_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.rowsWrittenPerDay, 100_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.rowsWrittenPerDaySafeCap, 90_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.queriesPerInvocationLimit, 1_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.boundParamsPerQueryLimit, 100);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.maxRowBytesLimit, 2_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.timeTravelDays, 7);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.resetUtc, "00:00");
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.quotaExceededStatus, 429);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.costUsd, 0);
+
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.readsPerDayLimit, 100_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.readsPerDaySafeCap, 90_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.writesPerDayLimit, 1_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.writesPerDaySafeCap, 900);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.writesPerSecondPerKeyLimit, 1);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.deletesPerDayLimit, 1_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.deletesPerDaySafeCap, 900);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.listsPerDayLimit, 1_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.listsPerDaySafeCap, 900);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.storageGbLimit, 1);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.storageGbSafeCap, 0.9);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.storageBytesLimit, 1_000_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.storageBytesSafeCap, 900_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.maxNamespacesPerAccount, 1_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.safeNamespacesCap, 900);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.maxKeyBytes, 512);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.maxMetadataBytes, 1_024);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.maxValueMib, 25);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.maxValueBytes, 26_214_400);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.resetUtc, "00:00");
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.quotaExceededStatus, 429);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.costUsd, 0);
+
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.stepsPerDayLimit, 3_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.stepsPerDaySafeCap, 2_700);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.maxStepsPerInstance, 1_024);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.safeStepsPerInstanceCap, 920);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.maxPersistedStateMbPerInstance, 100);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.safePersistedStateMbPerInstanceCap, 90);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.maxPersistedStateBytesPerInstance, 100_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.safePersistedStateBytesPerInstanceCap, 90_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.maxConcurrentInstancesPerAccount, 100);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.safeConcurrentInstancesCap, 90);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.maxSubrequestsPerInstance, 50);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.safeSubrequestsPerInstanceCap, 45);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.completedStateRetentionDays, 3);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.cpuMsPerStep, 10);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.resetUtc, "00:00");
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.quotaExceededStatus, 429);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.costUsd, 0);
 
   assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workersAi.neuronsPerDay, 10_000);
   assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workersAi.resetUtc, "00:00");
@@ -60,6 +139,18 @@ test("CLOUDFLARE_FREE_TIER_LIMITS and RESEND_FREE_TIER_LIMITS are deeply frozen"
   }, TypeError);
   assert.throws(() => {
     CLOUDFLARE_FREE_TIER_LIMITS.artifacts.opsPerDayLimit = 99_999;
+  }, TypeError);
+  assert.throws(() => {
+    CLOUDFLARE_FREE_TIER_LIMITS.kv.writesPerDayLimit = 99_999;
+  }, TypeError);
+  assert.throws(() => {
+    CLOUDFLARE_FREE_TIER_LIMITS.workflows.stepsPerDayLimit = 99_999;
+  }, TypeError);
+  assert.throws(() => {
+    CLOUDFLARE_FREE_TIER_LIMITS.workers.cronTriggersPerAccountLimit = 99;
+  }, TypeError);
+  assert.throws(() => {
+    CLOUDFLARE_FREE_TIER_LIMITS.d1.maxDatabaseBytesLimit = 999_999_999;
   }, TypeError);
 });
 

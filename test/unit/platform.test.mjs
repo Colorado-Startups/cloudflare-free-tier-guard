@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { CLOUDFLARE_FREE_TIER_LIMITS } from "../../dist/packages/core/index.js";
+import {
+  D1_FREE_TIER_LIMITS,
+  KV_FREE_TIER_LIMITS,
+  PLATFORM_SPEND_COUNTERS_MIGRATION_SQL,
+  PLATFORM_SPEND_METERS,
+  WORKERS_FREE_TIER_LIMITS,
+  WORKFLOWS_FREE_TIER_LIMITS,
+  createPlatformBudgetExceededResponse,
+  evaluateD1Guard,
+  evaluateKvDailyGuard,
+  evaluateWorkersAccountGuard,
+  evaluateWorkflowGuard,
+  getKvD1DailyUsage,
+  getWorkflowD1StepsUsed,
+  reserveKvD1DailyOps,
+  reserveWorkflowD1Steps,
+} from "../../dist/packages/platform/index.js";
+
+const FIXED_NOW = new Date("2026-12-28T23:00:00.000Z"); // 3600s until UTC midnight
+
+function createMockD1Database() {
+  const rows = new Map();
+  return {
+    rows,
+    prepare(query) {
+      const normalized = query.trim();
+      return {
+        bind(...values) {
+          return {
+            _query: normalized,
+            _values: values,
+            async first() {
+              if (normalized.startsWith("INSERT INTO spend_counters")) {
+                const [meter, period, amount, limit] = values;
+                const key = `${meter}\u0000${period}`;
+                const used = rows.get(key) ?? 0;
+                if (used + amount > limit) return null;
+                const next = used + amount;
+                rows.set(key, next);
+                return { used: next };
+              }
+              if (normalized.startsWith("SELECT used FROM spend_counters")) {
+                const [meter, period] = values;
+                const key = `${meter}\u0000${period}`;
+                if (!rows.has(key)) return null;
+                return { used: rows.get(key) };
+              }
+              throw new Error(`Unexpected first() SQL: ${query}`);
+            },
+            async run() {
+              throw new Error(`Unexpected run() SQL: ${query}`);
+            },
+          };
+        },
+        async first() {
+          throw new Error(`Unexpected unbound first() SQL: ${query}`);
+        },
+        async run() {
+          throw new Error(`Unexpected unbound run() SQL: ${query}`);
+        },
+      };
+    },
+    async batch(statements) {
+      if (statements.length !== 1) {
+        throw new Error(`Expected single atomic batch statement, got ${statements.length}`);
+      }
+      const stmt = statements[0];
+      if (!stmt._query.startsWith("WITH req(meter, period, amount, lim) AS")) {
+        throw new Error(`Unexpected batch SQL: ${stmt._query}`);
+      }
+      const items = JSON.parse(stmt._values[0]);
+      for (const item of items) {
+        const key = `${item.m}\u0000${item.p}`;
+        const used = rows.get(key) ?? 0;
+        if (used > item.l - item.a) {
+          return [{ results: [] }];
+        }
+      }
+      const updated = [];
+      for (const item of items) {
+        const key = `${item.m}\u0000${item.p}`;
+        const next = (rows.get(key) ?? 0) + item.a;
+        rows.set(key, next);
+        updated.push({ meter: item.m, period: item.p, used: next });
+      }
+      return [{ results: updated }];
+    },
+  };
+}
+
+test("platform constants and PLATFORM_SPEND_METERS are frozen and aligned with core limits", () => {
+  assert.equal(KV_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.kv);
+  assert.equal(D1_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.d1);
+  assert.equal(WORKFLOWS_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.workflows);
+  assert.equal(WORKERS_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.workers);
+  assert.equal(Object.isFrozen(PLATFORM_SPEND_METERS), true);
+  assert.ok(PLATFORM_SPEND_COUNTERS_MIGRATION_SQL.includes("CREATE TABLE IF NOT EXISTS spend_counters"));
+  assert.deepEqual(PLATFORM_SPEND_METERS, {
+    kvReads: "kv_reads",
+    kvWrites: "kv_writes",
+    kvDeletes: "kv_deletes",
+    kvLists: "kv_lists",
+    d1RowsRead: "d1_rows_read",
+    d1RowsWritten: "d1_rows_written",
+    workflowSteps: "workflow_steps",
+    workersRequests: "workers_requests",
+  });
+});
+
+test("evaluateKvDailyGuard checks all 10 metrics, 1s retry-after on hot-key writes, and fails closed", () => {
+  const ok = evaluateKvDailyGuard({
+    usedReads: 89_999,
+    requestedReads: 1,
+    usedWrites: 899,
+    requestedWrites: 1,
+    sameKeyWritesInCurrentSecond: 0,
+    requestedSameKeyWrites: 1,
+    usedDeletes: 899,
+    requestedDeletes: 1,
+    usedLists: 899,
+    requestedLists: 1,
+    storedBytes: 899_999_900,
+    requestedStorageBytes: 100,
+    namespaceCount: 899,
+    requestedNamespaces: 1,
+    keyBytes: 512,
+    valueBytes: 26_214_400,
+    metadataBytes: 1_024,
+    now: FIXED_NOW,
+  });
+  assert.deepEqual(ok, {
+    allowed: true,
+    status: 200,
+    breachedMetric: null,
+    breachedMetrics: [],
+    remaining: {
+      readsPerDay: 1,
+      writesPerDay: 1,
+      deletesPerDay: 1,
+      listsPerDay: 1,
+      storageBytes: 100,
+      namespaces: 1,
+    },
+    retryAfterSeconds: 0,
+  });
+
+  // Single-unit breach for each of the 10 metrics
+  const breachCases = [
+    ["reads_per_day", { usedReads: 90_000, requestedReads: 1 }, 3_600],
+    ["writes_per_day", { usedWrites: 900, requestedWrites: 1 }, 3_600],
+    [
+      "writes_per_second_per_key",
+      { sameKeyWritesInCurrentSecond: 1, requestedSameKeyWrites: 1 },
+      1,
+    ],
+    ["deletes_per_day", { usedDeletes: 900, requestedDeletes: 1 }, 3_600],
+    ["lists_per_day", { usedLists: 900, requestedLists: 1 }, 3_600],
+    ["storage_bytes", { storedBytes: 900_000_000, requestedStorageBytes: 1 }, 3_600],
+    ["namespaces", { namespaceCount: 900, requestedNamespaces: 1 }, 3_600],
+    ["key_bytes", { keyBytes: 513 }, 3_600],
+    ["value_bytes", { valueBytes: 26_214_401 }, 3_600],
+    ["metadata_bytes", { metadataBytes: 1_025 }, 3_600],
+  ];
+  for (const [metric, input, expectedRetry] of breachCases) {
+    const res = evaluateKvDailyGuard({ ...input, now: FIXED_NOW });
+    assert.equal(res.allowed, false, metric);
+    assert.equal(res.status, 429, metric);
+    assert.equal(res.breachedMetric, metric);
+    assert.deepEqual(res.breachedMetrics, [metric]);
+    assert.equal(res.retryAfterSeconds, expectedRetry, metric);
+  }
+
+  // Deterministic multi-breach ordering + daily retry-after takes precedence over 1s
+  const multi = evaluateKvDailyGuard({
+    usedReads: 90_001,
+    usedWrites: 901,
+    sameKeyWritesInCurrentSecond: 1,
+    requestedSameKeyWrites: 1,
+    usedDeletes: 901,
+    usedLists: 901,
+    storedBytes: 900_000_001,
+    namespaceCount: 901,
+    keyBytes: 513,
+    valueBytes: 26_214_401,
+    metadataBytes: 1_025,
+    now: FIXED_NOW,
+  });
+  assert.deepEqual(multi.breachedMetrics, [
+    "reads_per_day",
+    "writes_per_day",
+    "writes_per_second_per_key",
+    "deletes_per_day",
+    "lists_per_day",
+    "storage_bytes",
+    "namespaces",
+    "key_bytes",
+    "value_bytes",
+    "metadata_bytes",
+  ]);
+  assert.equal(multi.retryAfterSeconds, 3_600);
+  assert.equal(multi.remaining.writesPerDay, 0);
+  assert.equal(multi.remaining.storageBytes, 0);
+  assert.equal(multi.remaining.namespaces, 0);
+
+  // Custom caps up to hard limits allowed
+  const hardOk = evaluateKvDailyGuard({
+    usedReads: 100_000,
+    usedWrites: 1_000,
+    usedDeletes: 1_000,
+    usedLists: 1_000,
+    storedBytes: 1_000_000_000,
+    namespaceCount: 1_000,
+    caps: {
+      readsPerDay: 100_000,
+      writesPerDay: 1_000,
+      deletesPerDay: 1_000,
+      listsPerDay: 1_000,
+      storageBytes: 1_000_000_000,
+      namespaces: 1_000,
+    },
+  });
+  assert.equal(hardOk.allowed, true);
+
+  // Caps above Free Tier hard limits throw RangeError
+  for (const badCap of [
+    { readsPerDay: 100_001 },
+    { writesPerDay: 1_001 },
+    { writesPerSecondPerKey: 2 },
+    { deletesPerDay: 1_001 },
+    { listsPerDay: 1_001 },
+    { storageBytes: 1_000_000_001 },
+    { namespaces: 1_001 },
+    { maxKeyBytes: 513 },
+    { maxValueBytes: 26_214_401 },
+    { maxMetadataBytes: 1_025 },
+  ]) {
+    assert.throws(() => evaluateKvDailyGuard({ caps: badCap }), RangeError, JSON.stringify(badCap));
+  }
+
+  // Malformed inputs throw RangeError even when an earlier metric breaches
+  assert.throws(() => evaluateKvDailyGuard({ usedReads: 99_999, metadataBytes: -1 }), RangeError);
+  assert.throws(
+    () => evaluateKvDailyGuard({ usedWrites: Number.MAX_SAFE_INTEGER, requestedWrites: 1 }),
+    RangeError,
+  );
+  assert.throws(() => evaluateKvDailyGuard({ now: new Date("invalid") }), RangeError);
+  assert.throws(() => evaluateKvDailyGuard(null), RangeError);
+});
+
+test("evaluateD1Guard checks all 8 metrics including 500 MB single-DB and 5 GB account caps", () => {
+  const ok = evaluateD1Guard({
+    usedRowsRead: 4_499_999,
+    requestedRowsRead: 1,
+    usedRowsWritten: 89_999,
+    requestedRowsWritten: 1,
+    databaseBytes: 449_999_000,
+    accountStorageBytes: 4_499_999_000,
+    requestedStorageBytes: 1_000,
+    databaseCount: 8,
+    requestedDatabases: 1,
+    queriesInInvocation: 999,
+    requestedQueries: 1,
+    boundParamsInQuery: 100,
+    rowBytes: 2_000_000,
+    now: FIXED_NOW,
+  });
+  assert.deepEqual(ok, {
+    allowed: true,
+    status: 200,
+    breachedMetric: null,
+    breachedMetrics: [],
+    remaining: {
+      rowsReadPerDay: 1,
+      rowsWrittenPerDay: 1,
+      databaseBytes: 1_000,
+      accountStorageBytes: 1_000,
+      databases: 1,
+      queriesInInvocation: 1,
+    },
+    retryAfterSeconds: 0,
+  });
+
+  // requestedStorageBytes alone checks single-DB size (not accountStorageBytes)
+  const reqOnly = evaluateD1Guard({
+    requestedStorageBytes: 450_000_001,
+    now: FIXED_NOW,
+  });
+  assert.equal(reqOnly.allowed, false);
+  assert.deepEqual(reqOnly.breachedMetrics, ["database_bytes"]);
+  assert.equal(reqOnly.remaining.accountStorageBytes, null);
+
+  // requestedStorageBytes with accountStorageBytes only checks account cap (not single-DB)
+  const acctOnly = evaluateD1Guard({
+    accountStorageBytes: 4_500_000_000,
+    requestedStorageBytes: 1,
+    now: FIXED_NOW,
+  });
+  assert.equal(acctOnly.allowed, false);
+  assert.deepEqual(acctOnly.breachedMetrics, ["account_storage_bytes"]);
+  assert.equal(acctOnly.remaining.databaseBytes, null);
+
+  // Single-unit breach for all 8 metrics
+  const breachCases = [
+    ["rows_read_per_day", { usedRowsRead: 4_500_000, requestedRowsRead: 1 }],
+    ["rows_written_per_day", { usedRowsWritten: 90_000, requestedRowsWritten: 1 }],
+    ["database_bytes", { databaseBytes: 450_000_000, requestedStorageBytes: 1 }],
+    ["account_storage_bytes", { accountStorageBytes: 4_500_000_000, requestedStorageBytes: 1 }],
+    ["databases_per_account", { databaseCount: 9, requestedDatabases: 1 }],
+    ["queries_per_invocation", { queriesInInvocation: 1_000, requestedQueries: 1 }],
+    ["bound_params_per_query", { boundParamsInQuery: 101 }],
+    ["row_bytes", { rowBytes: 2_000_001 }],
+  ];
+  for (const [metric, input] of breachCases) {
+    const res = evaluateD1Guard({ ...input, now: FIXED_NOW });
+    assert.equal(res.allowed, false, metric);
+    assert.equal(res.status, 429, metric);
+    assert.equal(res.breachedMetric, metric);
+    assert.equal(res.retryAfterSeconds, 3_600, metric);
+  }
+
+  // Custom caps up to hard limits pass
+  const hardOk = evaluateD1Guard({
+    usedRowsRead: 5_000_000,
+    usedRowsWritten: 100_000,
+    databaseBytes: 500_000_000,
+    accountStorageBytes: 5_000_000_000,
+    databaseCount: 10,
+    caps: {
+      rowsReadPerDay: 5_000_000,
+      rowsWrittenPerDay: 100_000,
+      databaseBytes: 500_000_000,
+      accountStorageBytes: 5_000_000_000,
+      databasesPerAccount: 10,
+    },
+  });
+  assert.equal(hardOk.allowed, true);
+
+  // Caps above Free Tier hard limits throw RangeError
+  for (const badCap of [
+    { rowsReadPerDay: 5_000_001 },
+    { rowsWrittenPerDay: 100_001 },
+    { databaseBytes: 500_000_001 },
+    { accountStorageBytes: 5_000_000_001 },
+    { databasesPerAccount: 11 },
+    { queriesPerInvocation: 1_001 },
+    { boundParamsPerQuery: 101 },
+    { maxRowBytes: 2_000_001 },
+  ]) {
+    assert.throws(() => evaluateD1Guard({ caps: badCap }), RangeError, JSON.stringify(badCap));
+  }
+
+  assert.throws(() => evaluateD1Guard({ usedRowsRead: 5_000_000, rowBytes: -1 }), RangeError);
+  assert.throws(
+    () => evaluateD1Guard({ databaseBytes: Number.MAX_SAFE_INTEGER, requestedStorageBytes: 1 }),
+    RangeError,
+  );
+  assert.throws(() => evaluateD1Guard([]), RangeError);
+});
+
+test("evaluateWorkflowGuard checks all 5 metrics and shares requestedSteps with instanceSteps", () => {
+  const ok = evaluateWorkflowGuard({
+    usedStepsToday: 2_690,
+    requestedSteps: 10,
+    instanceSteps: 910,
+    instancePersistedStateBytes: 89_000_000,
+    requestedPersistedStateBytes: 1_000_000,
+    concurrentInstances: 89,
+    requestedConcurrentInstances: 1,
+    instanceSubrequests: 44,
+    requestedSubrequests: 1,
+    now: FIXED_NOW,
+  });
+  assert.deepEqual(ok, {
+    allowed: true,
+    status: 200,
+    breachedMetric: null,
+    breachedMetrics: [],
+    remaining: {
+      stepsPerDay: 10,
+      stepsPerInstance: 10,
+      persistedStateBytes: 1_000_000,
+      concurrentInstances: 1,
+      subrequestsPerInstance: 1,
+    },
+    retryAfterSeconds: 0,
+  });
+
+  // requestedSteps triggers steps_per_instance even when daily steps fit
+  const instBreach = evaluateWorkflowGuard({
+    usedStepsToday: 10,
+    requestedSteps: 5,
+    instanceSteps: 916,
+    now: FIXED_NOW,
+  });
+  assert.equal(instBreach.allowed, false);
+  assert.deepEqual(instBreach.breachedMetrics, ["steps_per_instance"]);
+  assert.equal(instBreach.retryAfterSeconds, 3_600);
+
+  const breachCases = [
+    ["steps_per_day", { usedStepsToday: 2_700, requestedSteps: 1 }],
+    ["steps_per_instance", { instanceSteps: 920, requestedSteps: 1 }],
+    [
+      "persisted_state_bytes",
+      { instancePersistedStateBytes: 90_000_000, requestedPersistedStateBytes: 1 },
+    ],
+    ["concurrent_instances", { concurrentInstances: 90, requestedConcurrentInstances: 1 }],
+    ["subrequests_per_instance", { instanceSubrequests: 45, requestedSubrequests: 1 }],
+  ];
+  for (const [metric, input] of breachCases) {
+    const res = evaluateWorkflowGuard({ ...input, now: FIXED_NOW });
+    assert.equal(res.allowed, false, metric);
+    assert.equal(res.status, 429, metric);
+    assert.equal(res.breachedMetric, metric);
+  }
+
+  // Hard caps allowed
+  assert.equal(
+    evaluateWorkflowGuard({
+      usedStepsToday: 3_000,
+      instanceSteps: 1_024,
+      instancePersistedStateBytes: 100_000_000,
+      concurrentInstances: 100,
+      instanceSubrequests: 50,
+      caps: {
+        stepsPerDay: 3_000,
+        stepsPerInstance: 1_024,
+        persistedStateBytes: 100_000_000,
+        concurrentInstances: 100,
+        subrequestsPerInstance: 50,
+      },
+    }).allowed,
+    true,
+  );
+
+  // Caps above Free Tier hard limits throw RangeError
+  for (const badCap of [
+    { stepsPerDay: 3_001 },
+    { stepsPerInstance: 1_025 },
+    { persistedStateBytes: 100_000_001 },
+    { concurrentInstances: 101 },
+    { subrequestsPerInstance: 51 },
+  ]) {
+    assert.throws(
+      () => evaluateWorkflowGuard({ caps: badCap }),
+      RangeError,
+      JSON.stringify(badCap),
+    );
+  }
+
+  assert.throws(
+    () => evaluateWorkflowGuard({ usedStepsToday: 3_000, instanceSubrequests: 1.5 }),
+    RangeError,
+  );
+  assert.throws(
+    () => evaluateWorkflowGuard({ instanceSteps: Number.MAX_SAFE_INTEGER, requestedSteps: 1 }),
+    RangeError,
+  );
+});
+
+test("evaluateWorkersAccountGuard enforces 5 Cron Triggers/account, Workers, Static Assets, and requests", () => {
+  assert.deepEqual(evaluateWorkersAccountGuard({}), {
+    allowed: true,
+    status: 200,
+    breachedMetric: null,
+    breachedMetrics: [],
+    remaining: {
+      cronTriggers: null,
+      workers: null,
+      staticAssets: null,
+      requestsPerDay: null,
+    },
+    retryAfterSeconds: 0,
+  });
+
+  // Safe cap: 4 of 5 Cron Triggers
+  assert.equal(
+    evaluateWorkersAccountGuard({ cronTriggers: 3, requestedCronTriggers: 1 }).allowed,
+    true,
+  );
+  const safeCronBreach = evaluateWorkersAccountGuard({
+    cronTriggers: 4,
+    requestedCronTriggers: 1,
+    now: FIXED_NOW,
+  });
+  assert.equal(safeCronBreach.allowed, false);
+  assert.equal(safeCronBreach.breachedMetric, "cron_triggers_per_account");
+  assert.equal(safeCronBreach.retryAfterSeconds, 3_600);
+
+  // Hard cap: 5 of 5 allowed; 6 denied
+  assert.equal(
+    evaluateWorkersAccountGuard({
+      cronTriggers: 4,
+      requestedCronTriggers: 1,
+      caps: { cronTriggersPerAccount: 5 },
+    }).allowed,
+    true,
+  );
+  assert.equal(
+    evaluateWorkersAccountGuard({
+      cronTriggers: 5,
+      requestedCronTriggers: 1,
+      caps: { cronTriggersPerAccount: 5 },
+    }).allowed,
+    false,
+  );
+
+  // All 4 metrics breach cleanly
+  const multi = evaluateWorkersAccountGuard({
+    cronTriggers: 5,
+    workersCount: 91,
+    staticAssetFiles: 18_001,
+    usedRequestsToday: 90_001,
+    now: FIXED_NOW,
+  });
+  assert.deepEqual(multi.breachedMetrics, [
+    "cron_triggers_per_account",
+    "workers_per_account",
+    "static_assets_per_version",
+    "requests_per_day",
+  ]);
+  assert.deepEqual(multi.remaining, {
+    cronTriggers: 0,
+    workers: 0,
+    staticAssets: 0,
+    requestsPerDay: 0,
+  });
+
+  // Caps above Free Tier hard limits throw RangeError
+  for (const badCap of [
+    { cronTriggersPerAccount: 6 },
+    { workersPerAccount: 101 },
+    { staticAssetsPerVersion: 20_001 },
+    { requestsPerDay: 100_001 },
+  ]) {
+    assert.throws(
+      () => evaluateWorkersAccountGuard({ caps: badCap }),
+      RangeError,
+      JSON.stringify(badCap),
+    );
+  }
+  assert.throws(
+    () => evaluateWorkersAccountGuard({ cronTriggers: 5, staticAssetFiles: -1 }),
+    RangeError,
+  );
+});
+
+test("createPlatformBudgetExceededResponse produces hardened 429 JSON responses", async () => {
+  const res = createPlatformBudgetExceededResponse({
+    allowed: false,
+    status: 429,
+    breachedMetric: "cron_triggers_per_account",
+    retryAfterSeconds: 3_600,
+  });
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("Content-Type"), "application/json; charset=utf-8");
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
+  assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(res.headers.get("Retry-After"), "3600");
+  const body = await res.json();
+  assert.equal(body.error, "free_tier_cap_exceeded");
+  assert.equal(body.resource, "platform_cron_triggers_per_account");
+
+  const fallback = createPlatformBudgetExceededResponse(
+    { allowed: false, status: 429, breachedMetric: null, retryAfterSeconds: 30 },
+    { retryAfterSeconds: 10, message: "Custom cap message" },
+  );
+  assert.equal(fallback.headers.get("Retry-After"), "10");
+  const fallbackBody = await fallback.json();
+  assert.equal(fallbackBody.resource, "platform");
+  assert.equal(fallbackBody.message, "Custom cap message");
+
+  assert.throws(
+    () =>
+      createPlatformBudgetExceededResponse({
+        allowed: false,
+        status: 429,
+        breachedMetric: "writes_per_day",
+        retryAfterSeconds: -1,
+      }),
+    RangeError,
+  );
+});
+
+test("reserveKvD1DailyOps and getKvD1DailyUsage enforce atomic multi-meter D1 reservations", async () => {
+  const db = createMockD1Database();
+
+  assert.deepEqual(await getKvD1DailyUsage(db, { now: FIXED_NOW }), {
+    period: "2026-12-28",
+    reads: 0,
+    writes: 0,
+    deletes: 0,
+    lists: 0,
+  });
+
+  // Zero-op check passes under cap
+  assert.deepEqual(
+    await reserveKvD1DailyOps(db, { caps: { writesPerDay: 5 }, now: FIXED_NOW }),
+    {
+      allowed: true,
+      status: 200,
+      breachedMetric: null,
+      breachedMetrics: [],
+      period: "2026-12-28",
+      retryAfterSeconds: 0,
+    },
+  );
+
+  // Multi-meter success
+  const ok = await reserveKvD1DailyOps(db, {
+    reads: 10,
+    writes: 4,
+    deletes: 2,
+    lists: 1,
+    caps: { readsPerDay: 100, writesPerDay: 5, deletesPerDay: 5, listsPerDay: 5 },
+    now: FIXED_NOW,
+  });
+  assert.equal(ok.allowed, true);
+  assert.deepEqual(await getKvD1DailyUsage(db, { now: FIXED_NOW }), {
+    period: "2026-12-28",
+    reads: 10,
+    writes: 4,
+    deletes: 2,
+    lists: 1,
+  });
+
+  // Atomic rollback when writes breach even though reads/deletes fit
+  const denied = await reserveKvD1DailyOps(db, {
+    reads: 5,
+    writes: 2,
+    deletes: 1,
+    caps: { readsPerDay: 100, writesPerDay: 5, deletesPerDay: 5, listsPerDay: 5 },
+    now: FIXED_NOW,
+  });
+  assert.deepEqual(denied, {
+    allowed: false,
+    status: 429,
+    breachedMetric: "writes_per_day",
+    breachedMetrics: ["writes_per_day"],
+    period: "2026-12-28",
+    retryAfterSeconds: 3_600,
+  });
+  // Unchanged after rollback
+  assert.deepEqual(await getKvD1DailyUsage(db, { now: FIXED_NOW }), {
+    period: "2026-12-28",
+    reads: 10,
+    writes: 4,
+    deletes: 2,
+    lists: 1,
+  });
+
+  // Single-meter path
+  const singleDeny = await reserveKvD1DailyOps(db, {
+    writes: 2,
+    caps: { writesPerDay: 5 },
+    now: FIXED_NOW,
+  });
+  assert.equal(singleDeny.allowed, false);
+  assert.equal(singleDeny.breachedMetric, "writes_per_day");
+
+  // Validation errors
+  await assert.rejects(
+    () => reserveKvD1DailyOps(db, { writes: 1, caps: { writesPerDay: 1_001 } }),
+    RangeError,
+  );
+  await assert.rejects(
+    () => reserveKvD1DailyOps(db, { reads: -1 }),
+    RangeError,
+  );
+  await assert.rejects(
+    () => reserveKvD1DailyOps(db, { meters: { writes: " bad" } }),
+    RangeError,
+  );
+  await assert.rejects(
+    () => getKvD1DailyUsage(db, { meters: { lists: "" } }),
+    RangeError,
+  );
+});
+
+test("reserveWorkflowD1Steps and getWorkflowD1StepsUsed enforce atomic daily step caps", async () => {
+  const db = createMockD1Database();
+
+  assert.deepEqual(await getWorkflowD1StepsUsed(db, { now: FIXED_NOW }), {
+    period: "2026-12-28",
+    usedSteps: 0,
+  });
+
+  assert.deepEqual(
+    await reserveWorkflowD1Steps(db, { steps: 0, dailyStepsCap: 10, now: FIXED_NOW }),
+    {
+      allowed: true,
+      status: 200,
+      breachedMetric: null,
+      period: "2026-12-28",
+      steps: 0,
+      retryAfterSeconds: 0,
+    },
+  );
+
+  const ok = await reserveWorkflowD1Steps(db, { steps: 7, dailyStepsCap: 10, now: FIXED_NOW });
+  assert.deepEqual(ok, {
+    allowed: true,
+    status: 200,
+    breachedMetric: null,
+    period: "2026-12-28",
+    steps: 7,
+    retryAfterSeconds: 0,
+  });
+  assert.deepEqual(await getWorkflowD1StepsUsed(db, { now: FIXED_NOW }), {
+    period: "2026-12-28",
+    usedSteps: 7,
+  });
+
+  const denied = await reserveWorkflowD1Steps(db, { steps: 4, dailyStepsCap: 10, now: FIXED_NOW });
+  assert.deepEqual(denied, {
+    allowed: false,
+    status: 429,
+    breachedMetric: "steps_per_day",
+    period: "2026-12-28",
+    steps: 4,
+    retryAfterSeconds: 3_600,
+  });
+  assert.equal((await getWorkflowD1StepsUsed(db, { now: FIXED_NOW })).usedSteps, 7);
+
+  // Zero-op check over cap denies
+  assert.equal(
+    (await reserveWorkflowD1Steps(db, { steps: 0, dailyStepsCap: 6, now: FIXED_NOW })).allowed,
+    false,
+  );
+
+  await assert.rejects(
+    () => reserveWorkflowD1Steps(db, { steps: 1, dailyStepsCap: 3_001 }),
+    RangeError,
+  );
+  await assert.rejects(
+    () => reserveWorkflowD1Steps(db, { steps: 1, meter: " " }),
+    RangeError,
+  );
+  await assert.rejects(
+    () => getWorkflowD1StepsUsed(db, { meter: "bad " }),
+    RangeError,
+  );
+});
