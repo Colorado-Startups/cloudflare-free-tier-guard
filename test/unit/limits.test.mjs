@@ -30,6 +30,8 @@ test("CLOUDFLARE_FREE_TIER_LIMITS and RESEND_FREE_TIER_LIMITS are deeply frozen"
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.workers), true);
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.d1), true);
   assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.r2), true);
+  assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.durableObjects), true);
+  assert.equal(Object.isFrozen(CLOUDFLARE_FREE_TIER_LIMITS.artifacts), true);
   assert.equal(Object.isFrozen(RESEND_FREE_TIER_LIMITS), true);
 
   assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workersAi.neuronsPerDay, 10_000);
@@ -38,12 +40,26 @@ test("CLOUDFLARE_FREE_TIER_LIMITS and RESEND_FREE_TIER_LIMITS are deeply frozen"
   assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workersAi.costUsd, 0);
   assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.r2.storageGbSafeCap, 9);
   assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.r2.classAOpsPerMonthSafeCap, 100_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.opsPerDayLimit, 1_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.opsPerDaySafeCap, 900);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.accountStorageBytesLimit, 100_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.accountStorageBytesSafeCap, 90_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.repoStorageBytesLimit, 32_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.repoStorageBytesSafeCap, 28_000_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.maxPushBytes, 67_108_864);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.maxFileBytes, 33_554_432);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.maxObjectsPerPush, 50_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.maxReposPerAccount, 1_000);
+  assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.artifacts.safeReposCap, 900);
   assert.equal(RESEND_FREE_TIER_LIMITS.maxContactsLimit, 1_000);
   assert.equal(RESEND_FREE_TIER_LIMITS.safeContactCap, 950);
   assert.equal(RESEND_FREE_TIER_LIMITS.reservationLeaseSeconds, 60);
 
   assert.throws(() => {
     CLOUDFLARE_FREE_TIER_LIMITS.workersAi.neuronsPerDay = 99_999;
+  }, TypeError);
+  assert.throws(() => {
+    CLOUDFLARE_FREE_TIER_LIMITS.artifacts.opsPerDayLimit = 99_999;
   }, TypeError);
 });
 

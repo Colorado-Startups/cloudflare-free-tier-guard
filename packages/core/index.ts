@@ -5,6 +5,7 @@ export {
   checkWorkerdRuntimeCompatibility,
   createBudgetExceededResponse,
   evaluateFreeTierCap,
+  type ArtifactsFreeTierLimits,
   type BudgetCheckInput,
   type BudgetCheckResult,
   type BudgetExceededResponseOptions,

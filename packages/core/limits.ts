@@ -55,12 +55,50 @@ export interface DurableObjectsFreeTierLimits {
   readonly costUsd: 0;
 }
 
+export interface ArtifactsFreeTierLimits {
+  readonly opsPerDayLimit: number;
+  readonly opsPerDaySafeCap: number;
+  readonly standardOpWeight: 1;
+  readonly contentReadsPerBilledOp: 100;
+  readonly tokenOpsPerBilledOp: 5;
+  readonly accountStorageMbLimit: number;
+  readonly accountStorageMbSafeCap: number;
+  readonly accountStorageBytesLimit: number;
+  readonly accountStorageBytesSafeCap: number;
+  readonly repoStorageMbLimit: number;
+  readonly repoStorageMbSafeCap: number;
+  readonly repoStorageBytesLimit: number;
+  readonly repoStorageBytesSafeCap: number;
+  readonly maxPushMib: number;
+  readonly maxPushBytes: number;
+  readonly maxFileMib: number;
+  readonly maxFileBytes: number;
+  readonly maxObjectsPerPush: number;
+  readonly maxRefUpdatesMib: number;
+  readonly maxRefUpdatesBytes: number;
+  readonly maxEntriesPerFolder: number;
+  readonly maxReposPerAccount: number;
+  readonly safeReposCap: number;
+  readonly rateLimitRequestsPer10Seconds: number;
+  readonly rateLimitWindowSeconds: number;
+  readonly namespaceMinLength: number;
+  readonly namespaceMaxLength: number;
+  readonly repoMinLength: number;
+  readonly repoMaxLength: number;
+  readonly tokenTtlMinSeconds: number;
+  readonly tokenTtlMaxSeconds: number;
+  readonly resetUtc: "00:00";
+  readonly quotaExceededStatus: 429;
+  readonly costUsd: 0;
+}
+
 export interface CloudflareFreeTierLimits {
   readonly workersAi: WorkersAiFreeTierLimits;
   readonly workers: WorkersFreeTierLimits;
   readonly d1: D1FreeTierLimits;
   readonly r2: R2FreeTierLimits;
   readonly durableObjects: DurableObjectsFreeTierLimits;
+  readonly artifacts: ArtifactsFreeTierLimits;
 }
 
 export interface ResendFreeTierLimits {
@@ -116,6 +154,42 @@ export const CLOUDFLARE_FREE_TIER_LIMITS: CloudflareFreeTierLimits = Object.free
     alarmWallTimeSecondsMax: 900,
     memoryMb: 128,
     minAlarmIntervalMs: 60_000,
+    resetUtc: "00:00",
+    quotaExceededStatus: 429,
+    costUsd: 0,
+  }),
+  artifacts: Object.freeze({
+    opsPerDayLimit: 1_000,
+    opsPerDaySafeCap: 900,
+    standardOpWeight: 1,
+    contentReadsPerBilledOp: 100,
+    tokenOpsPerBilledOp: 5,
+    accountStorageMbLimit: 100,
+    accountStorageMbSafeCap: 90,
+    accountStorageBytesLimit: 100_000_000,
+    accountStorageBytesSafeCap: 90_000_000,
+    repoStorageMbLimit: 32,
+    repoStorageMbSafeCap: 28,
+    repoStorageBytesLimit: 32_000_000,
+    repoStorageBytesSafeCap: 28_000_000,
+    maxPushMib: 64,
+    maxPushBytes: 67_108_864,
+    maxFileMib: 32,
+    maxFileBytes: 33_554_432,
+    maxObjectsPerPush: 50_000,
+    maxRefUpdatesMib: 1,
+    maxRefUpdatesBytes: 1_048_576,
+    maxEntriesPerFolder: 100_000,
+    maxReposPerAccount: 1_000,
+    safeReposCap: 900,
+    rateLimitRequestsPer10Seconds: 2_000,
+    rateLimitWindowSeconds: 10,
+    namespaceMinLength: 2,
+    namespaceMaxLength: 63,
+    repoMinLength: 1,
+    repoMaxLength: 255,
+    tokenTtlMinSeconds: 60,
+    tokenTtlMaxSeconds: 31_536_000,
     resetUtc: "00:00",
     quotaExceededStatus: 429,
     costUsd: 0,
