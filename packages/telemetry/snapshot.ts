@@ -591,11 +591,29 @@ export function resetAfterSecondsForKind(kind: BudgetPeriodKind, now: Date): num
   return 0;
 }
 
+function parseDecimalToFraction(value: number): { num: bigint; denom: bigint } {
+  const str = String(value);
+  const match = /^(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(str);
+  if (!match) {
+    throw new RangeError(`Threshold must be a non-negative finite number: ${str}`);
+  }
+  const intPart = match[1]!;
+  const fracPart = match[2] ?? "";
+  const exp = match[3] ? Number.parseInt(match[3], 10) : 0;
+  const digits = BigInt(intPart + fracPart);
+  const scale = exp - fracPart.length;
+  if (scale >= 0) {
+    return { num: digits * 10n ** BigInt(scale), denom: 1n };
+  }
+  return { num: digits, denom: 10n ** BigInt(-scale) };
+}
+
 function meetsThresholdPct(used: number, cap: number, thresholdPct: number): boolean {
   if (Number.isInteger(thresholdPct)) {
     return BigInt(used) * 100n >= BigInt(thresholdPct) * BigInt(cap);
   }
-  return (used / cap) * 100 >= thresholdPct;
+  const { num, denom } = parseDecimalToFraction(thresholdPct);
+  return BigInt(used) * 100n * denom >= num * BigInt(cap);
 }
 
 /**

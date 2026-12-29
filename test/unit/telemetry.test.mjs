@@ -342,6 +342,19 @@ test("evaluateMeterBudget computes exact BigInt threshold transitions and UTC mo
   assert.equal(monthly.resetAfterSeconds, 262_800);
   assert.equal(monthly.retryAfterSeconds, 262_800);
 
+  // Custom decimal threshold (avoids float drift where (285 / 1000) * 100 === 28.499999999999996)
+  const decimalExact = evaluateMeterBudget({
+    meter: "kv_writes",
+    period: "2026-12-28",
+    periodKind: "day",
+    used: 285,
+    cap: 1_000,
+    warnPct: 28.5,
+    criticalPct: 75,
+    now: FIXED_NOW,
+  });
+  assert.equal(decimalExact.severity, "warn");
+
   // Custom thresholds
   const custom = evaluateMeterBudget({
     meter: "kv_writes",
@@ -527,17 +540,18 @@ test("createFreeTierGuardMiddleware attaches headers, short-circuits 429, and di
   assert.equal(events.length, 2);
   assert.equal(events[1].severity, "critical");
 
-  // Next request reaches 10/10 -> exhausted allowed, transition fires
+  // Next request reaches 10/10 -> exhausted allowed, transition fires, NO Retry-After on 200 OK
   const w3 = createWaitUntilCollector();
   const r3 = await wrapped(new Request("https://example.org/chat"), {}, w3.ctx);
   await w3.flush();
   assert.equal(r3.status, 200);
   assert.equal(r3.headers.get("RateLimit-Remaining"), "0");
+  assert.equal(r3.headers.get("Retry-After"), null);
   assert.equal(events.length, 3);
   assert.equal(events[2].severity, "exhausted");
   assert.equal(events[2].blocked, false);
 
-  // Next request exceeds cap -> 429 short-circuit without calling handler
+  // Next request exceeds cap -> 429 short-circuit without calling handler, blocked alert fires once
   const w4 = createWaitUntilCollector();
   const r4 = await wrapped(new Request("https://example.org/chat"), {}, w4.ctx);
   await w4.flush();
@@ -548,6 +562,13 @@ test("createFreeTierGuardMiddleware attaches headers, short-circuits 429, and di
   assert.equal(events.length, 4);
   assert.equal(events[3].blocked, true);
   assert.equal(events[3].blockedMeter, "workers_requests");
+
+  // Repeated blocked 429 request respects onlyOnSeverityTransition (no alert flood)
+  const w5 = createWaitUntilCollector();
+  const r5 = await wrapped(new Request("https://example.org/chat"), {}, w5.ctx);
+  await w5.flush();
+  assert.equal(r5.status, 429);
+  assert.equal(events.length, 4);
 });
 
 test("middleware enforceAdditionalMeters blocks before charging requestMeters and respects 101", async () => {
@@ -583,6 +604,20 @@ test("middleware enforceAdditionalMeters blocks before charging requestMeters an
   const partialDenied = await partialWrapped(new Request("https://example.org/"), {});
   assert.equal(partialDenied.status, 429);
   assert.equal(partialDenied.headers.get("Retry-After"), "3600");
+
+  // Duplicate meter in requestMeters + additionalMeters keeps tighter cap (Math.min)
+  const dupDb = createMockD1Database([["workers_requests", "2026-12-28", 4]]);
+  const dupWrapped = createFreeTierGuardMiddleware({
+    db: dupDb,
+    now: () => FIXED_NOW,
+    requestMeters: [{ meter: "workers_requests", amount: 1, cap: 100 }],
+    additionalMeters: [{ meter: "workers_requests", cap: 5 }],
+  })(async () => new Response("ok"));
+  const dupRes = await dupWrapped(new Request("https://example.org/"), {});
+  assert.equal(dupRes.status, 200);
+  assert.equal(dupRes.headers.get("RateLimit-Limit"), "5");
+  assert.equal(dupRes.headers.get("RateLimit-Remaining"), "0");
+  assert.equal(dupRes.headers.get("Retry-After"), null);
 
   // applyBudgetHeaders leaves 101 untouched
   const fakeUpgrade = { status: 101 };
@@ -684,4 +719,15 @@ test("createBudgetHealthHandler enforces caller auth, returns module rollups, an
   );
   assert.equal(head.status, 503);
   assert.equal(await head.text(), "");
+
+  // Default exhaustedStatus: 200 must NOT emit Retry-After
+  const okStatusHealth = createBudgetHealthHandler({
+    db,
+    now: () => FIXED_NOW,
+    authorize: () => ({ ok: true }),
+    meters: [{ meter: "kv_writes", cap: 900 }],
+  });
+  const okExhausted = await okStatusHealth(new Request("https://example.org/health"), {});
+  assert.equal(okExhausted.status, 200);
+  assert.equal(okExhausted.headers.get("Retry-After"), null);
 });

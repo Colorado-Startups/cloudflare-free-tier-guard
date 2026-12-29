@@ -190,7 +190,11 @@ export function applyBudgetHeaders(
     if (options.includeHeadroomHeader !== false) {
       headers.set("X-Free-Tier-Headroom", formatFreeTierHeadroomHeader(meter));
     }
-    const retryAfter = options.retryAfterSeconds ?? meter.retryAfterSeconds;
+    const defaultRetryAfter =
+      response.status === 429 || response.status === 503
+        ? meter.retryAfterSeconds
+        : 0;
+    const retryAfter = options.retryAfterSeconds ?? defaultRetryAfter;
     if (retryAfter !== undefined && retryAfter > 0) {
       assertNonNegativeSafeInteger(retryAfter, "retryAfterSeconds");
       headers.set("Retry-After", String(retryAfter));
@@ -291,12 +295,31 @@ function mergeMonitoredSpecs(
   now: Date,
 ): BudgetMeterSpec[] {
   const merged: BudgetMeterSpec[] = [];
-  const seen = new Set<string>();
+  const indexByKey = new Map<string, number>();
   for (const spec of [...requestSpecs, ...additionalSpecs]) {
     const period = periodKeyForKind(spec.periodKind ?? "day", now);
     const key = JSON.stringify([spec.meter, period]);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      const existing = merged[existingIdx]!;
+      const existingHardLimit = existing.hardLimit ?? existing.cap;
+      const specHardLimit = spec.hardLimit ?? spec.cap;
+      merged[existingIdx] = {
+        ...existing,
+        cap: Math.min(existing.cap, spec.cap),
+        hardLimit: Math.min(existingHardLimit, specHardLimit),
+        warnPct:
+          existing.warnPct !== undefined && spec.warnPct !== undefined
+            ? Math.min(existing.warnPct, spec.warnPct)
+            : (existing.warnPct ?? spec.warnPct),
+        criticalPct:
+          existing.criticalPct !== undefined && spec.criticalPct !== undefined
+            ? Math.min(existing.criticalPct, spec.criticalPct)
+            : (existing.criticalPct ?? spec.criticalPct),
+      };
+      continue;
+    }
+    indexByKey.set(key, merged.length);
     merged.push(spec);
   }
   if (merged.length > MAX_SNAPSHOT_METERS) {
@@ -409,6 +432,39 @@ export function createFreeTierGuardMiddleware<
     return qualifying;
   }
 
+  function filterBlockedAlertMeters(
+    meters: readonly MeterBudgetSnapshot[],
+    nowMs: number,
+  ): MeterBudgetSnapshot[] {
+    const qualifying: MeterBudgetSnapshot[] = [];
+    for (const meter of meters) {
+      const key = `${meter.meter}\u0000${meter.period}\u0000blocked`;
+      if (onlyOnSeverityTransition) {
+        const prev = emittedSeverityByKey.get(key);
+        if (prev === "exhausted") {
+          continue;
+        }
+      }
+      if (alertCooldownMs > 0) {
+        const lastMs = lastAlertMsByKey.get(key);
+        if (lastMs !== undefined && nowMs - lastMs < alertCooldownMs) {
+          continue;
+        }
+      }
+      qualifying.push(meter);
+    }
+    for (const meter of qualifying) {
+      const key = `${meter.meter}\u0000${meter.period}\u0000blocked`;
+      if (onlyOnSeverityTransition) {
+        setBoundedMap(emittedSeverityByKey, key, "exhausted");
+      }
+      if (alertCooldownMs > 0) {
+        setBoundedMap(lastAlertMsByKey, key, nowMs);
+      }
+    }
+    return qualifying;
+  }
+
   const headerOpts = {
     cacheControl: options.cacheControl,
     includeHeadroomHeader: options.includeHeadroomHeader,
@@ -460,19 +516,22 @@ export function createFreeTierGuardMiddleware<
           const blocking = selectMostConstrainedMeter(preSnapshot)!;
           const retryAfter = blocking.retryAfterSeconds > 0 ? blocking.retryAfterSeconds : blocking.resetAfterSeconds;
           const exhaustedMeters = preSnapshot.meters.filter((m) => m.severity === "exhausted");
-          dispatchThresholdAlert(
-            options.onThreshold,
-            {
-              severity: "exhausted",
-              blocked: true,
-              blockedMeter: blocking.meter,
-              generatedAt: preSnapshot.generatedAt,
-              retryAfterSeconds: retryAfter,
-              meters: exhaustedMeters,
-              snapshot: preSnapshot,
-            },
-            waitUntil,
-          );
+          const qualifyingBlocked = filterBlockedAlertMeters(exhaustedMeters, now.getTime());
+          if (qualifyingBlocked.length > 0) {
+            dispatchThresholdAlert(
+              options.onThreshold,
+              {
+                severity: "exhausted",
+                blocked: true,
+                blockedMeter: blocking.meter,
+                generatedAt: preSnapshot.generatedAt,
+                retryAfterSeconds: retryAfter,
+                meters: qualifyingBlocked,
+                snapshot: preSnapshot,
+              },
+              waitUntil,
+            );
+          }
           return applyBudgetHeaders(
             createBudgetExceededResponse(blocking.meter, { retryAfterSeconds: retryAfter }),
             blocking,
@@ -542,19 +601,22 @@ export function createFreeTierGuardMiddleware<
         const alertMeters = snapshot.meters.filter(
           (m) => m.severity === "exhausted" || m.meter === blocking.meter,
         );
-        dispatchThresholdAlert(
-          options.onThreshold,
-          {
-            severity: "exhausted",
-            blocked: true,
-            blockedMeter: blocking.meter,
-            generatedAt: snapshot.generatedAt,
-            retryAfterSeconds: retryAfter,
-            meters: alertMeters,
-            snapshot,
-          },
-          waitUntil,
-        );
+        const qualifyingBlocked = filterBlockedAlertMeters(alertMeters, now.getTime());
+        if (qualifyingBlocked.length > 0) {
+          dispatchThresholdAlert(
+            options.onThreshold,
+            {
+              severity: "exhausted",
+              blocked: true,
+              blockedMeter: blocking.meter,
+              generatedAt: snapshot.generatedAt,
+              retryAfterSeconds: retryAfter,
+              meters: qualifyingBlocked,
+              snapshot,
+            },
+            waitUntil,
+          );
+        }
         return applyBudgetHeaders(
           createBudgetExceededResponse(blocking.meter, { retryAfterSeconds: retryAfter }),
           blocking,

@@ -349,6 +349,7 @@ interface Env {
 
 const guardMiddleware = createFreeTierGuardMiddleware<Env>({
   getDb: (env) => env.DB,
+  shouldSkip: (request) => new URL(request.url).pathname === "/health/budget",
   additionalMeters: createDefaultFreeTierMeters({ includeResendContacts: true }),
   onlyOnSeverityTransition: true,
   onThreshold: async (event) => {

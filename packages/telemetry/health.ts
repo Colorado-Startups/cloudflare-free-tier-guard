@@ -248,7 +248,10 @@ export function createBudgetHealthHandler<
       cacheControl: true,
       includeHeadroomHeader: options.includeHeadroomHeader,
       includeRateLimitHeaders: options.includeRateLimitHeaders,
-      retryAfterSeconds: snapshot.exhausted ? snapshot.retryAfterSeconds : 0,
+      retryAfterSeconds:
+        snapshot.exhausted && (status === 429 || status === 503)
+          ? snapshot.retryAfterSeconds
+          : 0,
     });
   };
 }
