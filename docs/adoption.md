@@ -24,18 +24,20 @@ npm install @colorado-startups/cloudflare-free-tier-guard
 Apply `SPEND_COUNTERS_MIGRATION_SQL` to your D1 database once, then wrap `env.AI`:
 
 ```ts
+import { createBudgetExceededResponse } from "@colorado-startups/cloudflare-free-tier-guard/core";
 import {
   BudgetExhaustedError,
   DEFAULT_SAFE_DAILY_NEURON_CAP,
-  createBudgetExceededResponse,
   createMeteredWorkersAiBinding,
+  type WorkersAiBindingLike,
 } from "@colorado-startups/cloudflare-free-tier-guard/workers-ai";
 
-export async function handleChat(env: { AI: unknown; DB: D1Database }, prompt: string): Promise<Response> {
-  const ai = createMeteredWorkersAiBinding({
-    ai: env.AI,
-    db: env.DB,
-    dailyCap: DEFAULT_SAFE_DAILY_NEURON_CAP, // 9,000 of 10,000 free Neurons/day
+export async function handleChat(
+  env: { AI: WorkersAiBindingLike; DB: D1Database },
+  prompt: string,
+): Promise<Response> {
+  const ai = createMeteredWorkersAiBinding(env.AI, env.DB, {
+    dailyNeuronCap: DEFAULT_SAFE_DAILY_NEURON_CAP, // 9,000 of 10,000 free Neurons/day
   });
 
   try {
@@ -63,57 +65,45 @@ import {
 } from "@colorado-startups/cloudflare-free-tier-guard/resend";
 
 // Marketing contact sync: enforces 950 cap, 60s lease, and SHA-256 suppression ledger.
-await syncSlotResendContactGuarded(env, {
-  email: "founder@example.org",
-  segmentId: "audience-id-placeholder",
-  slotMode: "standalone",
-});
+await syncSlotResendContactGuarded(
+  env.DB,
+  env, // { RESEND_API_KEY, RESEND_AUDIENCE_ID }
+  { email: "founder@example.org" },
+  { slotMode: "standalone" },
+);
 
 // Transactional email: bypasses contact-slot reservation.
-await sendResendEmail(
-  { apiKey: env.RESEND_API_KEY },
-  {
-    from: "auth@example.org",
-    to: "founder@example.org",
-    subject: "Sign-in link",
-    text: "Use this link to sign in.",
-  },
-);
+await sendResendEmail(env.RESEND_API_KEY, {
+  from: "auth@example.org",
+  to: "founder@example.org",
+  subject: "Sign-in link",
+  text: "Use this link to sign in.",
+  html: "<p>Use this link to sign in.</p>",
+});
 ```
 
 ## 3. D1 + R2 Backup & SHA-256 Restore Drill
 
 ```ts
 import {
-  DEFAULT_BACKUP_POLICY,
   createBackupWorkflowStepAdapter,
+  digestBody,
   runBackup,
   runDrill,
+  runIdAt,
+  type BackupEnv,
+  type BackupTools,
+  type WorkflowStepLike,
 } from "@colorado-startups/cloudflare-free-tier-guard/backup";
 
-export async function runNightlyBackup(env: {
-  DB: D1Database;
-  SOURCE_BUCKET: R2Bucket;
-  BACKUP_BUCKET: R2Bucket;
-  SCRATCH_DB: D1Database;
-  SCRATCH_BUCKET: R2Bucket;
-}) {
-  const summary = await runBackup(
-    {
-      d1Sources: [{ name: "app", db: env.DB }],
-      r2Sources: [{ name: "uploads", bucket: env.SOURCE_BUCKET }],
-      backupBucket: env.BACKUP_BUCKET,
-      policy: DEFAULT_BACKUP_POLICY, // 9 GB / 100k Class A safe caps
-    },
-    createBackupWorkflowStepAdapter(),
-  );
+export async function runNightlyBackup(env: BackupEnv, step: WorkflowStepLike) {
+  const backupStep = createBackupWorkflowStepAdapter(step);
+  const tools: BackupTools = { hash: digestBody, now: () => Date.now() };
+  const run = runIdAt(new Date());
+  const options = { sources: ["uploads"] };
 
-  return runDrill({
-    backupBucket: env.BACKUP_BUCKET,
-    scratchDb: env.SCRATCH_DB,
-    scratchBucket: env.SCRATCH_BUCKET,
-    runId: summary.runId,
-  });
+  const backup = await runBackup(env, backupStep, run, tools, options);
+  return runDrill(env, backupStep, backup.run, tools, options);
 }
 ```
 
@@ -121,35 +111,35 @@ export async function runNightlyBackup(env: {
 
 ```ts
 import {
-  buildAgentCard,
-  buildServerCard,
   createAgentCardHandler,
   createMcpWorkerHandler,
   createServerCardHandler,
 } from "@colorado-startups/cloudflare-free-tier-guard/edge";
 
 const handleMcp = createMcpWorkerHandler({
-  serverInfo: { name: "example-mcp", version: "1.0.0" },
+  server: { name: "example-mcp", version: "1.0.0" },
   tools: [],
-  allowedOrigins: ["https://example.org"],
+  corsOrigins: ["https://example.org"],
 });
 
-const handleServerCard = createServerCardHandler(
-  buildServerCard({
-    name: "example-mcp",
-    version: "1.0.0",
-    remotes: [{ url: "https://example.org/mcp" }],
-  }),
-);
-
-const handleAgentCard = createAgentCardHandler(
-  buildAgentCard({
-    name: "Example Agent",
+const handleServerCard = createServerCardHandler({
+  default: {
+    name: "example/example-mcp",
+    title: "Example MCP",
     description: "Zero-dollar Workers MCP edge.",
     version: "1.0.0",
-    url: "https://example.org/mcp",
-  }),
-);
+    remoteUrl: "https://example.org/mcp",
+  },
+});
+
+const handleAgentCard = createAgentCardHandler({
+  slug: "example-agent",
+  name: "Example Agent",
+  role: "assistant",
+  description: "Zero-dollar Workers MCP edge.",
+  version: "1.0.0",
+  url: "https://example.org/mcp",
+});
 ```
 
 ## Verification & Release Checks

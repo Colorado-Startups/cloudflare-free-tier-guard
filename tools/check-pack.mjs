@@ -112,6 +112,48 @@ function listJsFiles(dir, out = []) {
   return out;
 }
 
+function stripJsComments(source) {
+  let out = "";
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        out += c;
+        if (c === "\\" && i + 1 < len) {
+          i += 1;
+          out += source[i];
+        } else if (c === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < len && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 function assertRuntimePurity(packageRoot) {
   const distPackagesDir = join(packageRoot, "dist", "packages");
   assert.ok(existsSync(distPackagesDir), `Missing dist/packages in installed tarball: ${distPackagesDir}`);
@@ -120,7 +162,7 @@ function assertRuntimePurity(packageRoot) {
 
   for (const file of jsFiles) {
     const raw = readFileSync(file, "utf8");
-    const code = raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    const code = stripJsComments(raw);
     assert.equal(
       /(?:from|import\s*\(|require\s*\()\s*["']node:/.test(code),
       false,
