@@ -79,7 +79,7 @@ if (!check.allowed) {
 }
 ```
 
-See [`docs/adoption.md`](docs/adoption.md) for copy-paste recipes covering Workers AI, Resend, D1+R2 backups, and hardened `/mcp` routing, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+See [`docs/adoption.md`](docs/adoption.md) for the `v1.0.0` adoption guide covering all 11 subpath exports, SQL migrations matrix, `wrangler.jsonc` / TypeScript setup, and OIDC Trusted Publishing runbook, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 
 ## Roadmap ([Board #57](https://github.com/orgs/Colorado-Startups/projects/57))
 
@@ -95,7 +95,7 @@ See [`docs/adoption.md`](docs/adoption.md) for copy-paste recipes covering Worke
 | `CFG-8` | Extract hibernating Durable Object WebSocket `/link` relay (`./link`) | Done ([#58](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/58)) |
 | `CFG-9` | Workers KV, D1 row/size, Cron Trigger, and Workflows free-tier guards | Done ([#59](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/59), [#61](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/61)) |
 | `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Done ([#63](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/63)) |
-| `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | In progress ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49) merged; awaiting npmjs.org OIDC bootstrap for `0.1.2`) |
+| `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | In progress ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49) + `v1.0.0` pipeline merged; awaiting npmjs.org OIDC bootstrap for `v1.0.0`) |
 | `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Done ([#52](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/52), [#60](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/60)) |
 
 ## Local Checks
