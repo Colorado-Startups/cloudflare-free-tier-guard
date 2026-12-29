@@ -46,6 +46,10 @@ flowchart LR
 
 ## Quickstart
 
+```bash
+npm install @colorado-startups/cloudflare-free-tier-guard
+```
+
 ```ts
 import {
   CLOUDFLARE_FREE_TIER_LIMITS,
@@ -66,6 +70,8 @@ if (!check.allowed) {
 }
 ```
 
+See [`docs/adoption.md`](docs/adoption.md) for copy-paste recipes covering Workers AI, Resend, D1+R2 backups, and hardened `/mcp` routing, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+
 ## Roadmap ([Board #57](https://github.com/orgs/Colorado-Startups/projects/57))
 
 | Card | Milestone | Status |
@@ -80,7 +86,7 @@ if (!check.allowed) {
 | `CFG-8` | Extract hibernating Durable Object WebSocket `/link` relay (`./link`) | Todo |
 | `CFG-9` | Workers KV, D1 row/size, Cron Trigger, and Workflows free-tier guards | Todo |
 | `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Todo |
-| `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | Todo |
+| `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | In progress (`tools/check-pack.mjs`, `release.yml`, `CHANGELOG.md`, `docs/adoption.md`) |
 | `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Todo |
 
 ## Local Checks
@@ -91,6 +97,7 @@ npm run typecheck
 npm run build
 npm run test:unit
 npm run test:worker
+npm run check:pack
 ```
 
 ## Security & License

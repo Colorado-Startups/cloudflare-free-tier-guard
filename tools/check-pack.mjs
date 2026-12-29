@@ -1,0 +1,484 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
+// Verify npm pack allowlist, clean tarball install (no .npmrc), runtime purity,
+// ESM imports across every package.json export, and strict TypeScript NodeNext
+// and Bundler resolution.
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const NPM_CMD = process.platform === "win32" ? "npm.cmd" : "npm";
+const TSC_JS = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+
+function runNpm(args, options) {
+  const npmExecPath = process.env.npm_execpath;
+  if (npmExecPath && existsSync(npmExecPath)) {
+    return execFileSync(process.execPath, [npmExecPath, ...args], options);
+  }
+  return execFileSync(NPM_CMD, args, {
+    ...options,
+    shell: process.platform === "win32",
+  });
+}
+
+function runTsc(args, options) {
+  return execFileSync(process.execPath, [TSC_JS, ...args], options);
+}
+
+const EXPECTED_EXPORTS = [
+  ".",
+  "./core",
+  "./workers-ai",
+  "./resend",
+  "./backup",
+  "./edge",
+];
+
+const EXPECTED_ROOT_FILES = [
+  "package.json",
+  "LICENSE",
+  "README.md",
+  "CHANGELOG.md",
+  "SECURITY.md",
+  "THREAT-MODEL.md",
+  "llms.txt",
+];
+
+const FORBIDDEN_EXACT = new Set([
+  "tsconfig.json",
+  "tsconfig.build.json",
+  "package-lock.json",
+  "vitest.config.ts",
+  "wrangler.jsonc",
+  ".gitleaks.toml",
+  ".nvmrc",
+  ".npmrc",
+  "AGENTS.md",
+  "CLAUDE.md",
+]);
+
+function isForbiddenPackedPath(filePath) {
+  return (
+    /^(test|tools|docs|\.github)\//.test(filePath) ||
+    /\.test\.(m?js|ts)$/.test(filePath) ||
+    FORBIDDEN_EXACT.has(filePath) ||
+    filePath.startsWith(".env") ||
+    filePath === ".dev.vars"
+  );
+}
+
+function parsePackEntry(rawJson, label) {
+  const parsed = JSON.parse(rawJson);
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object"
+      ? Object.values(parsed)
+      : [];
+  assert.equal(entries.length, 1, `Expected single ${label} JSON entry`);
+  const [entry] = entries;
+  assert.ok(
+    entry && typeof entry.filename === "string" && Array.isArray(entry.files),
+    `Invalid ${label} JSON entry`,
+  );
+  return entry;
+}
+
+function normalizeRelative(p) {
+  return p.replace(/^\.\//, "");
+}
+
+function listJsFiles(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      listJsFiles(full, out);
+    } else if (entry.isFile() && full.endsWith(".js")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function assertRuntimePurity(packageRoot) {
+  const distPackagesDir = join(packageRoot, "dist", "packages");
+  assert.ok(existsSync(distPackagesDir), `Missing dist/packages in installed tarball: ${distPackagesDir}`);
+  const jsFiles = listJsFiles(distPackagesDir);
+  assert.ok(jsFiles.length > 0, "Expected packed dist/packages/**/*.js files");
+
+  for (const file of jsFiles) {
+    const raw = readFileSync(file, "utf8");
+    const code = raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    assert.equal(
+      /(?:from|import\s*\(|require\s*\()\s*["']node:/.test(code),
+      false,
+      `${file} must not import node:* modules`,
+    );
+    assert.equal(
+      /\bprocess\./.test(code),
+      false,
+      `${file} must not reference process.*`,
+    );
+    assert.equal(
+      /\bBuffer\./.test(code),
+      false,
+      `${file} must not reference Buffer.*`,
+    );
+  }
+}
+
+function main() {
+  assert.ok(existsSync(TSC_JS), `Missing local TypeScript compiler at ${TSC_JS}. Run npm ci.`);
+
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  assert.equal(
+    Object.keys(pkg.dependencies ?? {}).length,
+    0,
+    "package.json must have zero runtime dependencies",
+  );
+
+  const exportKeys = Object.keys(pkg.exports ?? {}).sort();
+  assert.deepEqual(
+    exportKeys,
+    [...EXPECTED_EXPORTS].sort(),
+    `Unexpected package.json exports: ${exportKeys.join(", ")}`,
+  );
+
+  // Ensure built output exists before packing (npm pack also triggers prepare).
+  if (!existsSync(join(ROOT, "dist", "packages", "index.js"))) {
+    runNpm(["run", "build"], { cwd: ROOT, stdio: "inherit" });
+  }
+
+  // Validate npm pack --dry-run --json output first.
+  const dryRunJson = runNpm(["pack", "--dry-run", "--json"], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  const dryRunEntry = parsePackEntry(dryRunJson, "npm pack --dry-run");
+  const dryRunPaths = new Set(dryRunEntry.files.map((f) => f.path));
+
+  const tmpRoot = mkdtempSync(join(tmpdir(), "cfg-pack-check-"));
+  const packDir = join(tmpRoot, "pack");
+  const consumerDir = join(tmpRoot, "consumer");
+
+  try {
+    mkdirSync(packDir, { recursive: true });
+    mkdirSync(consumerDir, { recursive: true });
+
+    const packJson = runNpm(["pack", "--json", "--pack-destination", packDir], {
+      cwd: ROOT,
+      encoding: "utf8",
+    });
+    const entry = parsePackEntry(packJson, "npm pack");
+    const tarballPath = join(packDir, entry.filename);
+    assert.ok(existsSync(tarballPath), `Missing tarball: ${tarballPath}`);
+
+    const actual = new Set(entry.files.map((f) => f.path));
+    assert.deepEqual(
+      [...actual].sort(),
+      [...dryRunPaths].sort(),
+      "npm pack --dry-run file list differs from actual tarball",
+    );
+
+    // Every declared export JS and .d.ts file must be packed.
+    for (const [subpath, spec] of Object.entries(pkg.exports)) {
+      assert.ok(spec && typeof spec === "object", `Invalid export entry for ${subpath}`);
+      const defaultPath = normalizeRelative(spec.default);
+      const typesPath = normalizeRelative(spec.types);
+      assert.ok(actual.has(defaultPath), `Missing JS export for ${subpath}: ${defaultPath}`);
+      assert.ok(actual.has(typesPath), `Missing types export for ${subpath}: ${typesPath}`);
+    }
+
+    for (const requiredFile of EXPECTED_ROOT_FILES) {
+      assert.ok(actual.has(requiredFile), `Missing required file in tarball: ${requiredFile}`);
+    }
+
+    const forbidden = [...actual].filter(isForbiddenPackedPath).sort();
+    assert.equal(forbidden.length, 0, `Forbidden files leaked into tarball: ${forbidden.join(", ")}`);
+
+    // Clean consumer project with default npm settings (no .npmrc).
+    writeFileSync(
+      join(consumerDir, "package.json"),
+      `${JSON.stringify({ name: "cfg-pack-consumer", private: true, type: "module" }, null, 2)}\n`,
+      "utf8",
+    );
+
+    runNpm(
+      ["install", "--prefer-offline", "--no-audit", "--no-fund", "--ignore-scripts", tarballPath],
+      { cwd: consumerDir, encoding: "utf8" },
+    );
+
+    // Verify runtime purity on installed dist/packages/**/*.js files.
+    const installedPkgRoot = join(consumerDir, "node_modules", ...pkg.name.split("/"));
+    assertRuntimePurity(installedPkgRoot);
+
+    // Runtime ESM import smoke test across all 6 package.json exports.
+    const runtimeSmoke = `
+import assert from "node:assert/strict";
+import {
+  CLOUDFLARE_FREE_TIER_LIMITS,
+  RESEND_FREE_TIER_LIMITS,
+  checkWorkerdRuntimeCompatibility,
+  createBudgetExceededResponse,
+  evaluateFreeTierCap,
+} from "@colorado-startups/cloudflare-free-tier-guard";
+import {
+  CLOUDFLARE_FREE_TIER_LIMITS as CORE_CF_LIMITS,
+  evaluateFreeTierCap as coreEvaluate,
+} from "@colorado-startups/cloudflare-free-tier-guard/core";
+import {
+  WORKERS_AI_MODELS,
+  checkGrounding,
+  createMeteredWorkersAiBinding,
+  createWorkersAiClient,
+  parseLlamaGuardVerdict,
+  reserveD1Budget,
+  reserveD1BudgetAll,
+  tapSseUsage,
+} from "@colorado-startups/cloudflare-free-tier-guard/workers-ai";
+import {
+  RESEND_FREE_CONTACT_CAP,
+  buildRawPlainTextEmail,
+  recordEmailSuppression,
+  syncResendContactGuarded,
+  syncSlotResendContactGuarded,
+} from "@colorado-startups/cloudflare-free-tier-guard/resend";
+import {
+  DEFAULT_BACKUP_POLICY,
+  backupConfigProblems,
+  createBackupWorkflowStepAdapter,
+  pruneRuns,
+  readSequences,
+  runBackup,
+  runDrill,
+  runRestore,
+  verifyBackupConsistency,
+} from "@colorado-startups/cloudflare-free-tier-guard/backup";
+import {
+  HibernatingLinkRelay,
+  SUPPORTED_PROTOCOL_VERSIONS,
+  buildAgentCard,
+  buildMcpAppUiResource,
+  buildServerCard,
+  checkOriginAndCsrf,
+  createLinkRelay,
+  createMcpWorkerHandler,
+  readBoundedBody,
+} from "@colorado-startups/cloudflare-free-tier-guard/edge";
+
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS, CORE_CF_LIMITS);
+assert.equal(evaluateFreeTierCap, coreEvaluate);
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workersAi.neuronsPerDay, 10_000);
+assert.equal(RESEND_FREE_TIER_LIMITS.safeContactCap, 950);
+assert.equal(RESEND_FREE_CONTACT_CAP, 950);
+assert.equal(evaluateFreeTierCap({ used: 10, requested: 5, cap: 20 }).allowed, true);
+assert.equal(createBudgetExceededResponse("workers_ai").status, 429);
+assert.equal(checkWorkerdRuntimeCompatibility().compatible, true);
+
+assert.equal(Array.isArray(WORKERS_AI_MODELS), true);
+assert.equal(typeof reserveD1Budget, "function");
+assert.equal(typeof reserveD1BudgetAll, "function");
+assert.equal(typeof createMeteredWorkersAiBinding, "function");
+assert.equal(typeof createWorkersAiClient, "function");
+assert.equal(typeof parseLlamaGuardVerdict, "function");
+assert.equal(typeof checkGrounding, "function");
+assert.equal(typeof tapSseUsage, "function");
+
+assert.equal(typeof syncResendContactGuarded, "function");
+assert.equal(typeof syncSlotResendContactGuarded, "function");
+assert.equal(typeof recordEmailSuppression, "function");
+assert.equal(typeof buildRawPlainTextEmail, "function");
+
+assert.equal(typeof DEFAULT_BACKUP_POLICY, "object");
+assert.equal(typeof runBackup, "function");
+assert.equal(typeof runDrill, "function");
+assert.equal(typeof runRestore, "function");
+assert.equal(typeof pruneRuns, "function");
+assert.equal(typeof backupConfigProblems, "function");
+assert.equal(typeof createBackupWorkflowStepAdapter, "function");
+assert.equal(typeof verifyBackupConsistency, "function");
+assert.equal(typeof readSequences, "function");
+
+assert.equal(Array.isArray(SUPPORTED_PROTOCOL_VERSIONS), true);
+assert.equal(typeof createMcpWorkerHandler, "function");
+assert.equal(typeof buildServerCard, "function");
+assert.equal(typeof buildAgentCard, "function");
+assert.equal(typeof buildMcpAppUiResource, "function");
+assert.equal(typeof HibernatingLinkRelay, "function");
+assert.equal(typeof createLinkRelay, "function");
+assert.equal(typeof checkOriginAndCsrf, "function");
+assert.equal(typeof readBoundedBody, "function");
+`;
+
+    execFileSync(process.execPath, ["--input-type=module", "-e", runtimeSmoke], {
+      cwd: consumerDir,
+      encoding: "utf8",
+    });
+
+    // Strict TypeScript NodeNext and Bundler resolution checks across all 6 exports.
+    const typeSmokeSource = `
+import {
+  CLOUDFLARE_FREE_TIER_LIMITS,
+  RESEND_FREE_TIER_LIMITS,
+  evaluateFreeTierCap,
+  type BudgetCheckResult,
+} from "@colorado-startups/cloudflare-free-tier-guard";
+import {
+  checkWorkerdRuntimeCompatibility,
+  createBudgetExceededResponse,
+  type CloudflareFreeTierLimits,
+} from "@colorado-startups/cloudflare-free-tier-guard/core";
+import {
+  createMeteredWorkersAiBinding,
+  createWorkersAiClient,
+  reserveD1BudgetAll,
+  tapSseUsage,
+  type D1DatabaseLike,
+  type WorkersAiClient,
+} from "@colorado-startups/cloudflare-free-tier-guard/workers-ai";
+import {
+  buildRawPlainTextEmail,
+  recordEmailSuppression,
+  syncResendContactGuarded,
+  syncSlotResendContactGuarded,
+  type GuardedResendSyncStatus,
+} from "@colorado-startups/cloudflare-free-tier-guard/resend";
+import {
+  DEFAULT_BACKUP_POLICY,
+  runBackup,
+  runDrill,
+  runRestore,
+  verifyBackupConsistency,
+  type BackupPolicy,
+} from "@colorado-startups/cloudflare-free-tier-guard/backup";
+import {
+  HibernatingLinkRelay,
+  buildAgentCard,
+  buildMcpAppUiResource,
+  buildServerCard,
+  createLinkRelay,
+  createMcpWorkerHandler,
+  type McpWorkerHandlerConfig,
+} from "@colorado-startups/cloudflare-free-tier-guard/edge";
+
+const limits: CloudflareFreeTierLimits = CLOUDFLARE_FREE_TIER_LIMITS;
+const check: BudgetCheckResult = evaluateFreeTierCap({
+  used: 0,
+  requested: 1,
+  cap: limits.workersAi.neuronsPerDay,
+});
+const policy: BackupPolicy = DEFAULT_BACKUP_POLICY;
+
+export type CheckTypes = {
+  limits: typeof limits;
+  resend: typeof RESEND_FREE_TIER_LIMITS;
+  check: typeof check;
+  compat: typeof checkWorkerdRuntimeCompatibility;
+  exceeded: typeof createBudgetExceededResponse;
+  metered: typeof createMeteredWorkersAiBinding;
+  client: typeof createWorkersAiClient;
+  clientType: WorkersAiClient;
+  d1Like: D1DatabaseLike;
+  reserveAll: typeof reserveD1BudgetAll;
+  sse: typeof tapSseUsage;
+  mime: typeof buildRawPlainTextEmail;
+  suppress: typeof recordEmailSuppression;
+  sync: typeof syncResendContactGuarded;
+  slotSync: typeof syncSlotResendContactGuarded;
+  syncStatus: GuardedResendSyncStatus;
+  policy: typeof policy;
+  backup: typeof runBackup;
+  drill: typeof runDrill;
+  restore: typeof runRestore;
+  consistency: typeof verifyBackupConsistency;
+  relayClass: typeof HibernatingLinkRelay;
+  relayFactory: typeof createLinkRelay;
+  agentCard: typeof buildAgentCard;
+  serverCard: typeof buildServerCard;
+  mcpApp: typeof buildMcpAppUiResource;
+  mcpHandler: typeof createMcpWorkerHandler;
+  mcpConfig: McpWorkerHandlerConfig;
+};
+`;
+
+    writeFileSync(join(consumerDir, "smoke-types.ts"), typeSmokeSource, "utf8");
+
+    const baseCompilerOptions = {
+      target: "ESNext",
+      lib: ["ESNext", "WebWorker"],
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      exactOptionalPropertyTypes: true,
+      noImplicitOverride: true,
+      verbatimModuleSyntax: true,
+      isolatedModules: true,
+      skipLibCheck: false,
+      noEmit: true,
+    };
+
+    const nodeNextConfigPath = join(consumerDir, "tsconfig.nodenext.json");
+    writeFileSync(
+      nodeNextConfigPath,
+      JSON.stringify(
+        {
+          compilerOptions: {
+            ...baseCompilerOptions,
+            module: "NodeNext",
+            moduleResolution: "NodeNext",
+          },
+          include: ["smoke-types.ts"],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const bundlerConfigPath = join(consumerDir, "tsconfig.bundler.json");
+    writeFileSync(
+      bundlerConfigPath,
+      JSON.stringify(
+        {
+          compilerOptions: {
+            ...baseCompilerOptions,
+            module: "ESNext",
+            moduleResolution: "Bundler",
+          },
+          include: ["smoke-types.ts"],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    runTsc(["--noEmit", "-p", nodeNextConfigPath], {
+      cwd: consumerDir,
+      stdio: "inherit",
+    });
+    runTsc(["--noEmit", "-p", bundlerConfigPath], {
+      cwd: consumerDir,
+      stdio: "inherit",
+    });
+
+    process.stdout.write(
+      `check-pack: OK (${entry.filename}, ${actual.size} files, ${EXPECTED_EXPORTS.length} exports, NodeNext + Bundler verified)\n`,
+    );
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+main();

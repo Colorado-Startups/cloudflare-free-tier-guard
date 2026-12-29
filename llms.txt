@@ -27,11 +27,14 @@
 ## Roadmap (Board #57)
 
 - Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`)
-- Todo: `CFG-6` (Artifacts guard), `CFG-7` (SQLite Durable Object guard), `CFG-8` (standalone `./link` relay), `CFG-9` (KV/D1/Cron/Workflows guards), `CFG-10` (unified headroom snapshot and alerts), `CFG-11` (release pipeline and `v1.0.0` guide), `CFG-12` (Resend remote-contact inventory seeding)
+- Todo: `CFG-6` (Artifacts guard), `CFG-7` (SQLite Durable Object guard), `CFG-8` (standalone `./link` relay), `CFG-9` (KV/D1/Cron/Workflows guards), `CFG-10` (unified headroom snapshot and alerts), `CFG-12` (Resend remote-contact inventory seeding)
+- In progress: `CFG-11` (OIDC release pipeline, `tools/check-pack.mjs`, `CHANGELOG.md`, `docs/adoption.md`)
 
 ## Documentation
 
 - [README.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/README.md)
+- [docs/adoption.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/docs/adoption.md)
+- [CHANGELOG.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/CHANGELOG.md)
 - [SECURITY.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/SECURITY.md)
 - [THREAT-MODEL.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/THREAT-MODEL.md)
 - [AGENTS.md](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/blob/main/AGENTS.md)
