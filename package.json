@@ -33,6 +33,10 @@
       "types": "./dist/packages/artifacts/index.d.ts",
       "default": "./dist/packages/artifacts/index.js"
     },
+    "./link": {
+      "types": "./dist/packages/link/index.d.ts",
+      "default": "./dist/packages/link/index.js"
+    },
     "./edge": {
       "types": "./dist/packages/edge/index.d.ts",
       "default": "./dist/packages/edge/index.js"
