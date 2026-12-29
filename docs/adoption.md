@@ -170,6 +170,7 @@ export function guardAlarmAndRequest(storage: DurableObjectStorageLike): Respons
     durationMs: 250,
     sqlRowsRead: 10,
     sqlRowsWritten: 2,
+    // storage.sql.databaseSize is per-DO; storageBytesCap defaults to the 4.5 GB account-wide safe cap.
   });
   if (!reservation.allowed) {
     return createDurableObjectBudgetExceededResponse(reservation);

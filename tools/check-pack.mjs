@@ -267,7 +267,7 @@ function main() {
     const installedPkgRoot = join(consumerDir, "node_modules", ...pkg.name.split("/"));
     assertRuntimePurity(installedPkgRoot);
 
-    // Runtime ESM import smoke test across all 6 package.json exports.
+    // Runtime ESM import smoke test across all 7 package.json exports.
     const runtimeSmoke = `
 import assert from "node:assert/strict";
 import {
@@ -397,7 +397,7 @@ assert.equal(typeof readBoundedBody, "function");
       encoding: "utf8",
     });
 
-    // Strict TypeScript NodeNext and Bundler resolution checks across all 6 exports.
+    // Strict TypeScript NodeNext and Bundler resolution checks across all 7 exports.
     const typeSmokeSource = `
 import {
   CLOUDFLARE_FREE_TIER_LIMITS,

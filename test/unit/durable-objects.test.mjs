@@ -15,6 +15,7 @@ import {
   evaluateDurableObjectDailyGuard,
   evaluateDurableObjectStorageGuard,
   getDurableObjectSqlUsage,
+  reserveDurableObjectD1Budget,
   reserveDurableObjectSqlBudget,
 } from "../../dist/packages/durable-objects/index.js";
 
@@ -416,4 +417,82 @@ test("reserveDurableObjectSqlBudget rolls back all writes on breach and checks d
     () => reserveDurableObjectSqlBudget(storage, { durationMs: 100, gbSeconds: 0.1 }),
     RangeError,
   );
+});
+
+test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, uncapped alarm overflow, and D1 alarm/storage checks", async () => {
+  // 2007 milli-GB-s exact boundary (2007 / 1000 * 1000 floats to 2006.9999999999998 or 2007.0000000000002 in JS).
+  const exactAlarm = canScheduleAlarm({
+    intervalMs: 3_600_000,
+    activeObjects: 1,
+    estimatedDurationMsPerAlarm: 16_056, // 16056 * 128 / 1024 = 2007 milli-GB-s exact
+    caps: { gbSecondsPerDay: 2.007 },
+    now: FIXED_NOW,
+  });
+  assert.equal(exactAlarm.allowed, true);
+  assert.equal(exactAlarm.status, 200);
+
+  // Missing databaseSize still enforces storageBytesCap against requestedStorageBytes.
+  const noSizeStorage = createMockSqlStorage({ databaseSize: undefined });
+  const sizeDenied = reserveDurableObjectSqlBudget(noSizeStorage, {
+    requests: 1,
+    requestedStorageBytes: 1_001,
+    caps: { storageBytesCap: 1_000 },
+    now: FIXED_NOW,
+  });
+  assert.equal(sizeDenied.allowed, false);
+  assert.equal(sizeDenied.breachedMetric, "storage_bytes");
+  assert.equal(getDurableObjectSqlUsage(noSizeStorage, FIXED_NOW).requests, 0);
+
+  // Uncapped alarms overflow throws RangeError BEFORE mutating requests without transactionSync.
+  const noTxOverflow = createMockSqlStorage({ withTransactions: false });
+  noTxOverflow.rows.set(
+    `${DURABLE_OBJECT_SPEND_METERS.alarms}\u00002026-12-28`,
+    Number.MAX_SAFE_INTEGER,
+  );
+  assert.throws(
+    () =>
+      reserveDurableObjectSqlBudget(noTxOverflow, {
+        requests: 1,
+        alarms: 1,
+        now: FIXED_NOW,
+      }),
+    RangeError,
+  );
+  assert.equal(getDurableObjectSqlUsage(noTxOverflow, FIXED_NOW).requests, 0);
+
+  // reserveDurableObjectD1Budget rejects requestedStorageBytes > 0 and records uncapped alarms.
+  const captured = [];
+  const mockDb = {
+    prepare(query) {
+      return {
+        bind(...values) {
+          captured.push({ query, values });
+          return this;
+        },
+        async first() {
+          return { used: 1 };
+        },
+        async run() {
+          return { results: [] };
+        },
+      };
+    },
+    async batch() {
+      return [];
+    },
+  };
+  await assert.rejects(
+    () => reserveDurableObjectD1Budget(mockDb, { requestedStorageBytes: 10, now: FIXED_NOW }),
+    RangeError,
+  );
+  const alarmRes = await reserveDurableObjectD1Budget(mockDb, {
+    alarms: 2,
+    now: FIXED_NOW,
+  });
+  assert.equal(alarmRes.allowed, true);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].values[0], DURABLE_OBJECT_SPEND_METERS.alarms);
+  assert.equal(captured[0].values[1], "2026-12-28");
+  assert.equal(captured[0].values[2], 2);
+  assert.equal(captured[0].values[3], Number.MAX_SAFE_INTEGER);
 });

@@ -330,22 +330,20 @@ export function estimateDurableObjectMilliGbSeconds(input: DurableObjectDuration
   return milli;
 }
 
-/**
- * Evaluates all 4 daily SQLite Durable Object dimensions against safe caps
- * (default 90% of Cloudflare Workers Free limits).
- * Validates every input before short-circuiting so invalid numbers always throw RangeError.
- */
-export function evaluateDurableObjectDailyGuard(
-  input: DurableObjectDailyGuardInput,
+function evaluateDailyGuardWithMilli(
+  input: Omit<DurableObjectDailyGuardInput, "usedGbSeconds" | "requestedGbSeconds"> & {
+    readonly usedGbMilli: number;
+    readonly requestedGbMilli: number;
+  },
 ): DurableObjectDailyGuardResult {
   const usedRequests = assertNonNegativeSafeInteger(input.usedRequests, "usedRequests");
   const requestedRequests = assertNonNegativeSafeInteger(
     input.requestedRequests ?? 0,
     "requestedRequests",
   );
-  const usedGbMilli = ceilMilliGbSeconds(input.usedGbSeconds, "usedGbSeconds");
-  const requestedGbMilli = ceilMilliGbSeconds(
-    input.requestedGbSeconds ?? 0,
+  const usedGbMilli = assertNonNegativeSafeInteger(input.usedGbMilli, "usedGbSeconds");
+  const requestedGbMilli = assertNonNegativeSafeInteger(
+    input.requestedGbMilli,
     "requestedGbSeconds",
   );
   const usedSqlRowsRead = assertNonNegativeSafeInteger(input.usedSqlRowsRead, "usedSqlRowsRead");
@@ -421,6 +419,33 @@ export function evaluateDurableObjectDailyGuard(
     },
     retryAfterSeconds: allowed ? 0 : secondsUntilUtcMidnight(now),
   };
+}
+
+/**
+ * Evaluates all 4 daily SQLite Durable Object dimensions against safe caps
+ * (default 90% of Cloudflare Workers Free limits).
+ * Validates every input before short-circuiting so invalid numbers always throw RangeError.
+ */
+export function evaluateDurableObjectDailyGuard(
+  input: DurableObjectDailyGuardInput,
+): DurableObjectDailyGuardResult {
+  const usedGbMilli = ceilMilliGbSeconds(input.usedGbSeconds, "usedGbSeconds");
+  const requestedGbMilli = ceilMilliGbSeconds(
+    input.requestedGbSeconds ?? 0,
+    "requestedGbSeconds",
+  );
+  return evaluateDailyGuardWithMilli({
+    usedRequests: input.usedRequests,
+    requestedRequests: input.requestedRequests,
+    usedGbMilli,
+    requestedGbMilli,
+    usedSqlRowsRead: input.usedSqlRowsRead,
+    requestedSqlRowsRead: input.requestedSqlRowsRead,
+    usedSqlRowsWritten: input.usedSqlRowsWritten,
+    requestedSqlRowsWritten: input.requestedSqlRowsWritten,
+    caps: input.caps,
+    now: input.now,
+  });
 }
 
 /**
@@ -565,11 +590,12 @@ export function canScheduleAlarm(
     "projectedSqlRowsWritten",
   );
 
-  const daily = evaluateDurableObjectDailyGuard({
+  const usedGbMilli = ceilMilliGbSeconds(input.usedGbSeconds ?? 0, "usedGbSeconds");
+  const daily = evaluateDailyGuardWithMilli({
     usedRequests: input.usedRequests ?? 0,
     requestedRequests: projectedAlarmsRemainingToday,
-    usedGbSeconds: input.usedGbSeconds ?? 0,
-    requestedGbSeconds: projectedGbMilli / MILLI,
+    usedGbMilli,
+    requestedGbMilli: projectedGbMilli,
     usedSqlRowsRead: input.usedSqlRowsRead ?? 0,
     requestedSqlRowsRead: projectedRowsRead,
     usedSqlRowsWritten: input.usedSqlRowsWritten ?? 0,
@@ -806,15 +832,17 @@ export function reserveDurableObjectSqlBudget(
     const current = readSnapshotFromSql(storage.sql, req.period);
 
     if (
-      current.databaseSizeBytes !== null &&
       assertSafeSum(
-        current.databaseSizeBytes,
+        current.databaseSizeBytes ?? 0,
         req.requestedStorageBytes,
         "databaseSizeBytes + requestedStorageBytes",
       ) > req.storageBytesCap
     ) {
       throw new SqlBudgetAbort("storage_bytes");
     }
+
+    // Validate uncapped alarms overflow before any counter mutation.
+    assertSafeSum(current.alarms, req.alarms, "alarms");
 
     const checks: ReadonlyArray<{
       readonly metric: DurableObjectDailyMetric | "alarms";
@@ -980,6 +1008,11 @@ export async function reserveDurableObjectD1Budget(
   input: DurableObjectReservationInput,
 ): Promise<DurableObjectD1ReservationResult> {
   const req = normalizeReservation(input);
+  if (req.requestedStorageBytes > 0) {
+    throw new RangeError(
+      "reserveDurableObjectD1Budget does not track storage bytes; use evaluateDurableObjectStorageGuard or reserveDurableObjectSqlBudget",
+    );
+  }
   const items: D1BudgetReservation[] = [];
 
   if (req.requests > 0) {
@@ -1014,12 +1047,12 @@ export async function reserveDurableObjectD1Budget(
       limit: req.sqlRowsWrittenCap,
     });
   }
-  if (req.alarms > 0 && req.alarmsCap !== null) {
+  if (req.alarms > 0) {
     items.push({
       meter: DURABLE_OBJECT_SPEND_METERS.alarms,
       period: req.period,
       amount: req.alarms,
-      limit: req.alarmsCap,
+      limit: req.alarmsCap ?? Number.MAX_SAFE_INTEGER,
     });
   }
 
