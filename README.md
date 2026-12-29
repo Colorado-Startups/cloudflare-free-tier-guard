@@ -24,7 +24,7 @@ flowchart LR
 | Cloudflare Artifacts | `1,000` ops/day, `100` MB account / `32` MB repo, `64` MiB push, `32` MiB file, `50,000` objects, `1,000` repos | `900` ops/day safe cap, `90` MB / `28` MB storage caps, `100:1` read / `5:1` token ceil weighting, naming guard | `CFG-6` |
 | MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, standalone hibernating WS relay | `CFG-5`, `CFG-8` |
 
-## What Ships Now (`CFG-1`, `CFG-2`, `CFG-3`, `CFG-4`, `CFG-5`, `CFG-6`, `CFG-7`, `CFG-8`, `CFG-9`, `CFG-10`, `CFG-12`, `CFG-11` repo pipeline)
+## What Ships Now (`v1.0.0`: `CFG-1` through `CFG-12`)
 
 | Export / File | Purpose |
 | --- | --- |
@@ -95,7 +95,7 @@ See [`docs/adoption.md`](docs/adoption.md) for the `v1.0.0` adoption guide cover
 | `CFG-8` | Extract hibernating Durable Object WebSocket `/link` relay (`./link`) | Done ([#58](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/58)) |
 | `CFG-9` | Workers KV, D1 row/size, Cron Trigger, and Workflows free-tier guards | Done ([#59](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/59), [#61](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/61)) |
 | `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Done ([#63](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/63)) |
-| `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | In progress ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49) + `v1.0.0` pipeline merged; awaiting npmjs.org OIDC bootstrap for `v1.0.0`) |
+| `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | Done ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49), [#65](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/65), [`v1.0.0`](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/releases/tag/v1.0.0) published on [npmjs.org](https://www.npmjs.com/package/@colorado-startups/cloudflare-free-tier-guard) with OIDC provenance) |
 | `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Done ([#52](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/52), [#60](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/60)) |
 
 ## Local Checks
