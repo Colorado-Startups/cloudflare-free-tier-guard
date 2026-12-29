@@ -169,9 +169,14 @@ function assertRuntimePurity(packageRoot) {
     const raw = readFileSync(file, "utf8");
     const code = stripJsComments(raw);
     assert.equal(
-      /(?:from|import\s*\(|require\s*\()\s*["']node:/.test(code),
+      /(?:from|(?<!\.)\bimport(?:\s*\()?|(?<!\.)\brequire\s*\()\s*["']node:/.test(code),
       false,
       `${file} must not import node:* modules`,
+    );
+    assert.equal(
+      /(?:from|(?<!\.)\bimport(?:\s*\()?|(?<!\.)\brequire\s*\()\s*["']cloudflare:/.test(code),
+      false,
+      `${file} must not import cloudflare:* modules`,
     );
     assert.equal(
       /\bprocess\./.test(code),
@@ -195,6 +200,18 @@ function main() {
     0,
     "package.json must have zero runtime dependencies",
   );
+  assert.equal(pkg.license, "Apache-2.0", "package.json license must be Apache-2.0");
+  assert.equal(pkg.type, "module", "package.json type must be module");
+  assert.equal(
+    pkg.publishConfig?.access,
+    "public",
+    "package.json publishConfig.access must be public",
+  );
+  assert.match(
+    pkg.version ?? "",
+    /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/,
+    `package.json version must be valid semver: ${pkg.version}`,
+  );
 
   const exportKeys = Object.keys(pkg.exports ?? {}).sort();
   assert.deepEqual(
@@ -202,6 +219,16 @@ function main() {
     [...EXPECTED_EXPORTS].sort(),
     `Unexpected package.json exports: ${exportKeys.join(", ")}`,
   );
+  for (const [subpath, spec] of Object.entries(pkg.exports)) {
+    assert.ok(spec && typeof spec === "object", `Invalid export entry for ${subpath}`);
+    assert.equal(
+      Object.keys(spec).join(","),
+      "types,default",
+      `Export ${subpath} must declare exactly "types" before "default" for TypeScript NodeNext resolution`,
+    );
+    assert.equal(typeof spec.types, "string", `Export ${subpath} types must be a string`);
+    assert.equal(typeof spec.default, "string", `Export ${subpath} default must be a string`);
+  }
 
   // Ensure built output exists before packing (npm pack also triggers prepare).
   if (!existsSync(join(ROOT, "dist", "packages", "index.js"))) {
@@ -296,9 +323,24 @@ import {
   tapSseUsage,
 } from "@colorado-startups/cloudflare-free-tier-guard/workers-ai";
 import {
+  RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL,
+  RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL,
   RESEND_FREE_CONTACT_CAP,
+  RESEND_GUARD_MIGRATION_SQL,
+  RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL,
+  backfillMemberNormalizedEmails,
   buildRawPlainTextEmail,
+  checkResendContactExists,
+  deleteResendContactVerified,
+  deleteResendMemberContact,
+  getResendCapacitySnapshot,
+  isEmailSuppressed,
+  listResendContacts,
+  reconcilePendingResendPreferences,
   recordEmailSuppression,
+  seedResendInventory,
+  sendPlainTextEmail,
+  sendResendEmail,
   syncResendContactGuarded,
   syncSlotResendContactGuarded,
 } from "@colorado-startups/cloudflare-free-tier-guard/resend";
@@ -415,6 +457,21 @@ assert.equal(typeof syncResendContactGuarded, "function");
 assert.equal(typeof syncSlotResendContactGuarded, "function");
 assert.equal(typeof recordEmailSuppression, "function");
 assert.equal(typeof buildRawPlainTextEmail, "function");
+assert.equal(typeof seedResendInventory, "function");
+assert.equal(typeof listResendContacts, "function");
+assert.equal(typeof deleteResendMemberContact, "function");
+assert.equal(typeof deleteResendContactVerified, "function");
+assert.equal(typeof checkResendContactExists, "function");
+assert.equal(typeof getResendCapacitySnapshot, "function");
+assert.equal(typeof backfillMemberNormalizedEmails, "function");
+assert.equal(typeof reconcilePendingResendPreferences, "function");
+assert.equal(typeof isEmailSuppressed, "function");
+assert.equal(typeof sendResendEmail, "function");
+assert.equal(typeof sendPlainTextEmail, "function");
+assert.equal(typeof RESEND_GUARD_MIGRATION_SQL, "string");
+assert.equal(typeof RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL, "string");
+assert.equal(typeof RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL, "string");
+assert.equal(typeof RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL, "string");
 
 assert.equal(typeof DEFAULT_BACKUP_POLICY, "object");
 assert.equal(typeof runBackup, "function");
@@ -534,6 +591,38 @@ assert.equal(typeof parseLinkFrame, "function");
 assert.equal(typeof validateLinkClientFrame, "function");
 assert.equal(typeof signLinkNonce, "function");
 assert.equal(typeof verifyLinkNonce, "function");
+
+// Programmatic barrel parity verification across all subpath exports.
+const BARREL_ALLOWLIST = {
+  "./edge": new Set(["escapeHtml"]),
+};
+const rootMod = await import("@colorado-startups/cloudflare-free-tier-guard");
+const subpaths = ${JSON.stringify(EXPECTED_EXPORTS.filter((p) => p !== "."))};
+for (const subpath of subpaths) {
+  const specifier = "@colorado-startups/cloudflare-free-tier-guard" + subpath.slice(1);
+  const subMod = await import(specifier);
+  const keys = Object.keys(subMod);
+  assert.ok(keys.length > 0, "Expected non-empty exports for " + subpath);
+  const allowedDiffs = BARREL_ALLOWLIST[subpath] ?? new Set();
+  for (const key of keys) {
+    if (allowedDiffs.has(key)) continue;
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(rootMod, key),
+      "Root barrel missing export " + key + " from " + subpath,
+    );
+    assert.equal(
+      rootMod[key],
+      subMod[key],
+      "Root barrel export " + key + " differs from " + subpath,
+    );
+  }
+}
+
+// Export encapsulation: internal dist paths must be rejected.
+await assert.rejects(
+  () => import("@colorado-startups/cloudflare-free-tier-guard/dist/packages/core/limits.js"),
+  (err) => err && err.code === "ERR_PACKAGE_PATH_NOT_EXPORTED",
+);
 `;
 
     execFileSync(process.execPath, ["--input-type=module", "-e", runtimeSmoke], {
@@ -565,11 +654,34 @@ import {
   type WorkersAiClient,
 } from "@colorado-startups/cloudflare-free-tier-guard/workers-ai";
 import {
+  RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL,
+  RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL,
+  RESEND_GUARD_MIGRATION_SQL,
+  RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL,
+  backfillMemberNormalizedEmails,
   buildRawPlainTextEmail,
+  checkResendContactExists,
+  deleteResendContactVerified,
+  deleteResendMemberContact,
+  getResendCapacitySnapshot,
+  isEmailSuppressed,
+  listResendContacts,
+  reconcilePendingResendPreferences,
   recordEmailSuppression,
+  seedResendInventory,
+  sendPlainTextEmail,
+  sendResendEmail,
   syncResendContactGuarded,
   syncSlotResendContactGuarded,
+  type DeleteResendContactResult,
+  type DeleteResendMemberContactInput,
+  type DeleteResendMemberContactResult,
   type GuardedResendSyncStatus,
+  type ListResendContactsResult,
+  type ResendCapacitySnapshot,
+  type ResendContactExistsResult,
+  type SeedResendInventoryOptions,
+  type SeedResendInventoryResult,
 } from "@colorado-startups/cloudflare-free-tier-guard/resend";
 import {
   DEFAULT_BACKUP_POLICY,
@@ -670,6 +782,29 @@ export type CheckTypes = {
   sync: typeof syncResendContactGuarded;
   slotSync: typeof syncSlotResendContactGuarded;
   syncStatus: GuardedResendSyncStatus;
+  seedInventory: typeof seedResendInventory;
+  seedOptions: SeedResendInventoryOptions;
+  seedResult: SeedResendInventoryResult;
+  listContacts: typeof listResendContacts;
+  listContactsResult: ListResendContactsResult;
+  deleteMember: typeof deleteResendMemberContact;
+  deleteMemberInput: DeleteResendMemberContactInput;
+  deleteMemberResult: DeleteResendMemberContactResult;
+  deleteVerified: typeof deleteResendContactVerified;
+  deleteVerifiedResult: DeleteResendContactResult;
+  checkExists: typeof checkResendContactExists;
+  checkExistsResult: ResendContactExistsResult;
+  capacitySnapshot: typeof getResendCapacitySnapshot;
+  capacitySnapshotType: ResendCapacitySnapshot;
+  backfillEmails: typeof backfillMemberNormalizedEmails;
+  reconcilePrefs: typeof reconcilePendingResendPreferences;
+  isSuppressed: typeof isEmailSuppressed;
+  sendEmail: typeof sendResendEmail;
+  sendPlain: typeof sendPlainTextEmail;
+  resendGuardSql: typeof RESEND_GUARD_MIGRATION_SQL;
+  resendLedgerAlterSql: typeof RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL;
+  resendObservedAlterSql: typeof RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL;
+  resendNormAlterSql: typeof RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL;
   policy: typeof policy;
   backup: typeof runBackup;
   drill: typeof runDrill;
