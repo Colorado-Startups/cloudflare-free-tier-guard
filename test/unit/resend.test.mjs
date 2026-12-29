@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   EMAIL_SUPPRESSIONS_MIGRATION_SQL,
   RESEND_CLAIM_LEASE_MS,
+  RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL,
   RESEND_CONTACT_SLOTS_MIGRATION_SQL,
   RESEND_FREE_CONTACT_CAP,
   RESEND_GUARD_MIGRATION_SQL,
@@ -12,10 +13,12 @@ import {
   RESEND_MEMBER_SYNC_SCHEMA_SQL,
   addResendContact,
   buildRawPlainTextEmail,
+  deleteResendContactVerified,
   deleteResendEmail,
   emailSha256Hex,
   encodeRfc2047Words,
   escapeHtml,
+  listResendContacts,
   normalizeContactEmail,
   resendStatusOutcome,
   sendPlainTextEmail,
@@ -30,6 +33,9 @@ test("constants and SQL migrations match free-tier Resend contract", () => {
   assert.ok(EMAIL_SUPPRESSIONS_MIGRATION_SQL.includes("email_sha256 TEXT PRIMARY KEY"));
   assert.ok(!EMAIL_SUPPRESSIONS_MIGRATION_SQL.includes("REFERENCES community_members"));
   assert.ok(RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("claim_expires_at"));
+  assert.ok(RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("member_id TEXT"));
+  assert.ok(!RESEND_CONTACT_SLOTS_MIGRATION_SQL.includes("REFERENCES community_members"));
+  assert.ok(RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL.includes("ADD COLUMN member_id TEXT"));
   assert.ok(RESEND_GUARD_MIGRATION_SQL.includes("email_suppressions"));
   assert.ok(RESEND_GUARD_MIGRATION_SQL.includes("resend_contact_slots"));
   assert.ok(RESEND_MEMBER_SYNC_SCHEMA_SQL.includes("resend_slot_owner"));
@@ -195,4 +201,172 @@ test("Resend REST client maps statuses, treats 404 delete/unsubscribe as ok, and
   assert.equal(await unsubscribeResendEmail(undefined, "a@example.org", { fetchImpl }), "skipped");
   assert.equal(await deleteResendEmail(undefined, "a@example.org", { fetchImpl }), "skipped");
   assert.equal(calls.length, 4);
+});
+
+test("listResendContacts paginates with cursor, hashes emails only, and fails closed on cycles or malformed payloads", async () => {
+  const skipped = await listResendContacts(undefined);
+  assert.equal(skipped.outcome, "skipped");
+  assert.equal(skipped.complete, false);
+  assert.equal(skipped.totalContacts, 0);
+
+  await assert.rejects(() => listResendContacts("rk_test", { pageSize: 0 }), RangeError);
+  await assert.rejects(() => listResendContacts("rk_test", { pageSize: 101 }), RangeError);
+  await assert.rejects(() => listResendContacts("rk_test", { maxPages: 0 }), RangeError);
+
+  const seenUrls = [];
+  const fetchPaged = async (url) => {
+    seenUrls.push(String(url));
+    const parsed = new URL(String(url));
+    const after = parsed.searchParams.get("after");
+    assert.equal(parsed.searchParams.get("segment_id"), "seg_1");
+    assert.equal(parsed.searchParams.get("limit"), "2");
+    if (!after) {
+      return new Response(
+        JSON.stringify({
+          object: "list",
+          has_more: true,
+          data: [
+            { id: "ct_1", email: "First@Example.org", unsubscribed: false, created_at: "2026-12-01T00:00:00Z" },
+            { id: "ct_2", email: "Second@Example.org", unsubscribed: true, created_at: "2026-12-02T00:00:00Z" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        object: "list",
+        has_more: false,
+        data: [
+          { id: "ct_2", email: "second@example.org", unsubscribed: true },
+          { id: "ct_3", email: "third@example.org", unsubscribed: false },
+        ],
+      }),
+      { status: 200 },
+    );
+  };
+
+  const listed = await listResendContacts("rk_test", {
+    segmentId: "seg_1",
+    pageSize: 2,
+    fetchImpl: fetchPaged,
+  });
+  assert.equal(listed.outcome, "ok");
+  assert.equal(listed.complete, true);
+  assert.equal(listed.pagesFetched, 2);
+  assert.equal(listed.totalContacts, 3);
+  assert.equal(listed.unsubscribedCount, 1);
+  assert.equal(seenUrls.length, 2);
+  for (const item of listed.contacts) {
+    assert.equal("email" in item, false);
+    assert.match(item.emailSha256, /^[0-9a-f]{64}$/);
+  }
+  assert.equal(listed.contacts[0].emailSha256, await emailSha256Hex("first@example.org"));
+
+  const bounded = await listResendContacts("rk_test", {
+    segmentId: "seg_1",
+    pageSize: 2,
+    maxPages: 1,
+    fetchImpl: fetchPaged,
+  });
+  assert.equal(bounded.outcome, "ok");
+  assert.equal(bounded.complete, false);
+  assert.equal(bounded.pagesFetched, 1);
+  assert.equal(bounded.totalContacts, 2);
+
+  // Missing/non-boolean has_more fails closed.
+  const missingHasMore = await listResendContacts("rk_test", {
+    fetchImpl: async () => new Response(JSON.stringify({ object: "list", data: [] }), { status: 200 }),
+  });
+  assert.equal(missingHasMore.outcome, "delivery");
+  assert.equal(missingHasMore.complete, false);
+
+  // Malformed contact entry fails closed instead of silently skipping.
+  const badEntry = await listResendContacts("rk_test", {
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ object: "list", has_more: false, data: [{ id: "ct_bad" }] }), { status: 200 }),
+  });
+  assert.equal(badEntry.outcome, "delivery");
+  assert.equal(badEntry.complete, false);
+
+  let cycleCalls = 0;
+  const cycleRes = await listResendContacts("rk_test", {
+    pageSize: 1,
+    fetchImpl: async () => {
+      cycleCalls += 1;
+      return new Response(
+        JSON.stringify({
+          object: "list",
+          has_more: true,
+          data: [{ id: "ct_loop", email: "loop@example.org", unsubscribed: false }],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(cycleRes.outcome, "delivery");
+  assert.equal(cycleRes.complete, false);
+  assert.equal(cycleCalls, 2);
+});
+
+test("deleteResendContactVerified confirms true deletes and fails closed on deleted!=true, invalid JSON, or failures", async () => {
+  assert.deepEqual(await deleteResendContactVerified(undefined, "a@example.org"), {
+    outcome: "skipped",
+    confirmedDeleted: false,
+    status: null,
+  });
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(JSON.stringify({ id: "ct_1", deleted: true }), { status: 200 }),
+    }),
+    { outcome: "ok", confirmedDeleted: true, status: 200 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(JSON.stringify({ id: "ct_1", deleted: false }), { status: 200 }),
+    }),
+    { outcome: "delivery", confirmedDeleted: false, status: 200 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(JSON.stringify({ id: "ct_1", deleted: "yes" }), { status: 200 }),
+    }),
+    { outcome: "delivery", confirmedDeleted: false, status: 200 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(JSON.stringify({}), { status: 200 }),
+    }),
+    { outcome: "delivery", confirmedDeleted: false, status: 200 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response("<html>proxy error</html>", { status: 200 }),
+    }),
+    { outcome: "delivery", confirmedDeleted: false, status: 200 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(null, { status: 204 }),
+    }),
+    { outcome: "ok", confirmedDeleted: true, status: 204 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response(null, { status: 404 }),
+    }),
+    { outcome: "ok", confirmedDeleted: true, status: 404 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response("{}", { status: 500 }),
+    }),
+    { outcome: "delivery", confirmedDeleted: false, status: 500 },
+  );
+  assert.deepEqual(
+    await deleteResendContactVerified("rk_test", "a@example.org", {
+      fetchImpl: async () => new Response("{}", { status: 403 }),
+    }),
+    { outcome: "unavailable", confirmedDeleted: false, status: 403 },
+  );
 });
