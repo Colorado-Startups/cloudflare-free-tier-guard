@@ -401,6 +401,36 @@ test("evaluateWorkflowGuard checks all 5 metrics and shares requestedSteps with 
   assert.deepEqual(instBreach.breachedMetrics, ["steps_per_instance"]);
   assert.equal(instBreach.retryAfterSeconds, 3_600);
 
+  // step.sleep counts toward daily steps but not per-instance step limit
+  const sleepAtInstanceCap = evaluateWorkflowGuard({
+    usedStepsToday: 1_000,
+    requestedSteps: 1,
+    instanceSteps: 920,
+    requestedInstanceSteps: 0,
+    now: FIXED_NOW,
+  });
+  assert.equal(sleepAtInstanceCap.allowed, true);
+  assert.equal(sleepAtInstanceCap.status, 200);
+  assert.equal(sleepAtInstanceCap.remaining.stepsPerDay, 1_700);
+  assert.equal(sleepAtInstanceCap.remaining.stepsPerInstance, 0);
+
+  const sleepAtDailyCap = evaluateWorkflowGuard({
+    usedStepsToday: 2_700,
+    requestedSteps: 1,
+    instanceSteps: 920,
+    requestedInstanceSteps: 0,
+    now: FIXED_NOW,
+  });
+  assert.equal(sleepAtDailyCap.allowed, false);
+  assert.deepEqual(sleepAtDailyCap.breachedMetrics, ["steps_per_day"]);
+  assert.equal(sleepAtDailyCap.retryAfterSeconds, 3_600);
+
+  // Invalid requestedInstanceSteps throws RangeError even when instanceSteps is omitted
+  assert.throws(
+    () => evaluateWorkflowGuard({ requestedInstanceSteps: -1 }),
+    RangeError,
+  );
+
   const breachCases = [
     ["steps_per_day", { usedStepsToday: 2_700, requestedSteps: 1 }],
     ["steps_per_instance", { instanceSteps: 920, requestedSteps: 1 }],

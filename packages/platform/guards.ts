@@ -194,6 +194,12 @@ export interface WorkflowGuardInput {
   readonly usedStepsToday?: number | undefined;
   readonly requestedSteps?: number | undefined;
   readonly instanceSteps?: number | undefined;
+  /**
+   * Optional per-instance step delta when an operation counts differently against the
+   * daily quota vs the per-instance limit (for example `step.sleep`, which counts
+   * toward daily billed steps but not the per-instance limit). Defaults to `requestedSteps`.
+   */
+  readonly requestedInstanceSteps?: number | undefined;
   readonly instancePersistedStateBytes?: number | undefined;
   readonly requestedPersistedStateBytes?: number | undefined;
   readonly concurrentInstances?: number | undefined;
@@ -781,6 +787,8 @@ export function evaluateD1Guard(input: D1GuardInput): D1GuardResult {
  * Fail-closed evaluator for Cloudflare Workflows Free limits and safe caps.
  * Covers daily steps (3,000/day), steps/instance (1,024), persisted state (100 MB/instance),
  * concurrent instances (100/account), and subrequests/instance (50).
+ * Pass `requestedInstanceSteps: 0` for operations like `step.sleep` that count toward
+ * daily billed steps (`requestedSteps`) but not the per-instance step maximum.
  */
 export function evaluateWorkflowGuard(input: WorkflowGuardInput): WorkflowGuardResult {
   const raw = assertObjectInput(input, "input");
@@ -797,6 +805,10 @@ export function evaluateWorkflowGuard(input: WorkflowGuardInput): WorkflowGuardR
     raw.instanceSteps !== undefined
       ? assertNonNegativeSafeInteger(raw.instanceSteps, "instanceSteps")
       : null;
+  const requestedInstanceSteps =
+    raw.requestedInstanceSteps !== undefined
+      ? assertNonNegativeSafeInteger(raw.requestedInstanceSteps, "requestedInstanceSteps")
+      : requestedSteps;
 
   const hasStateCheck =
     raw.instancePersistedStateBytes !== undefined ||
@@ -876,7 +888,11 @@ export function evaluateWorkflowGuard(input: WorkflowGuardInput): WorkflowGuardR
   );
   const projectedInstanceSteps =
     instanceSteps !== null
-      ? assertSafeSum(instanceSteps, requestedSteps, "instanceSteps + requestedSteps")
+      ? assertSafeSum(
+          instanceSteps,
+          requestedInstanceSteps,
+          "instanceSteps + requestedInstanceSteps",
+        )
       : null;
   const projectedPersistedStateBytes =
     instancePersistedStateBytes !== null && requestedPersistedStateBytes !== null
