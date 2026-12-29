@@ -28,6 +28,8 @@ export const DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER = 2;
 export const DURABLE_OBJECT_SQL_LEDGER_READS = 5;
 /** Conservative worst-case SQLite row reads per `spend_counters` upsert (PK lookup + conflict row). */
 export const DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT = 2;
+/** Conservative pre-flight SQLite page headroom (2 x 4 KiB pages for table + PK index split) before ledger upserts. */
+export const DURABLE_OBJECT_SQL_LEDGER_PAGE_HEADROOM_BYTES = 8_192;
 
 export const DURABLE_OBJECT_SPEND_METERS = Object.freeze({
   requests: "do_requests",
@@ -51,9 +53,12 @@ export interface DurableObjectSqlStorageLike {
   exec(query: string, ...bindings: unknown[]): DurableObjectSqlCursorLike<Record<string, unknown>>;
 }
 
-export interface DurableObjectStorageLike {
+export interface DurableObjectSqlOnlyStorageLike {
   readonly sql: DurableObjectSqlStorageLike;
-  transactionSync?<T>(closure: () => T): T;
+}
+
+export interface DurableObjectStorageLike extends DurableObjectSqlOnlyStorageLike {
+  transactionSync<T>(closure: () => T): T;
 }
 
 export type DurableObjectDailyMetric =
@@ -203,6 +208,11 @@ export interface DurableObjectSqlReservationInput extends DurableObjectReservati
    * growth externally through a shared account ledger.
    */
   readonly otherObjectsStoredBytes?: number | undefined;
+  /**
+   * Conservative pre-flight SQLite page headroom reserved before issuing ledger upserts
+   * so near-cap denials fail closed with zero billed writes (defaults to 8,192 bytes / 2 pages).
+   */
+  readonly ledgerPageHeadroomBytes?: number | undefined;
 }
 
 export interface DurableObjectD1ReservationInput {
@@ -724,6 +734,13 @@ function readDatabaseSizeBytes(sql: DurableObjectSqlStorageLike): number | null 
     : null;
 }
 
+function hasSpendCountersTable(sql: DurableObjectSqlStorageLike): boolean {
+  const rows = sql
+    .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'spend_counters'")
+    .toArray();
+  return rows.length > 0;
+}
+
 function readSnapshotFromSql(sql: DurableObjectSqlStorageLike, period: string): DurableObjectSqlUsage {
   const requests = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.requests, period);
   const gbSecondsMilli = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.gbSecondsMilli, period);
@@ -745,7 +762,7 @@ function readSnapshotFromSql(sql: DurableObjectSqlStorageLike, period: string): 
 /**
  * Ensures the `spend_counters` table exists inside a SQLite Durable Object.
  */
-export function ensureDurableObjectSpendCountersTable(storage: DurableObjectStorageLike): void {
+export function ensureDurableObjectSpendCountersTable(storage: DurableObjectSqlOnlyStorageLike): void {
   storage.sql.exec(DO_SPEND_COUNTERS_MIGRATION_SQL);
 }
 
@@ -753,7 +770,7 @@ export function ensureDurableObjectSpendCountersTable(storage: DurableObjectStor
  * Reads today's `spend_counters` usage and `storage.sql.databaseSize` from a SQLite Durable Object.
  */
 export function getDurableObjectSqlUsage(
-  storage: DurableObjectStorageLike,
+  storage: DurableObjectSqlOnlyStorageLike,
   now?: Date,
 ): DurableObjectSqlUsage {
   const period = utcDayPeriod(resolveNow(now));
@@ -882,7 +899,15 @@ export function reserveDurableObjectSqlBudget(
     input.otherObjectsStoredBytes ?? 0,
     "otherObjectsStoredBytes",
   );
-  ensureDurableObjectSpendCountersTable(storage);
+  const resolvedLedgerHeadroomBytes = assertNonNegativeSafeInteger(
+    input.ledgerPageHeadroomBytes ?? DURABLE_OBJECT_SQL_LEDGER_PAGE_HEADROOM_BYTES,
+    "ledgerPageHeadroomBytes",
+  );
+  if (!storage || typeof storage.transactionSync !== "function") {
+    throw new TypeError(
+      "reserveDurableObjectSqlBudget requires storage.transactionSync for atomic rollback on cap or post-write databaseSize breaches",
+    );
+  }
 
   const hasAnyMeter =
     req.requests > 0 ||
@@ -890,6 +915,7 @@ export function reserveDurableObjectSqlBudget(
     req.sqlRowsRead > 0 ||
     req.sqlRowsWritten > 0 ||
     req.alarms > 0;
+  const ledgerHeadroomBytes = hasAnyMeter ? resolvedLedgerHeadroomBytes : 0;
   const extraMeters =
     (req.requests > 0 ? 1 : 0) + (req.gbSecondsMilli > 0 ? 1 : 0) + (req.alarms > 0 ? 1 : 0);
   const totalUpserts = hasAnyMeter ? extraMeters + 2 : 0; // +2 for sql_rows_read and sql_rows_written
@@ -910,25 +936,44 @@ export function reserveDurableObjectSqlBudget(
     : 0;
 
   const runAttempt = (): DurableObjectSqlUsage => {
-    const current = readSnapshotFromSql(storage.sql, req.period);
-
-    const objectProjectedBytes = assertSafeSum(
-      current.databaseSizeBytes ?? 0,
+    // Check pre-flight storage + ledger page headroom BEFORE DDL or counter reads so
+    // cold near-cap DOs never create spend_counters or trigger billed SQLite writes.
+    const preWriteDbSize = readDatabaseSizeBytes(storage.sql);
+    const baseObjectProjectedBytes = assertSafeSum(
+      preWriteDbSize ?? 0,
       req.requestedStorageBytes,
       "databaseSizeBytes + requestedStorageBytes",
     );
-    if (objectProjectedBytes > perObjectStorageBytesCap) {
-      throw new SqlBudgetAbort("storage_bytes", current);
-    }
+    const preWriteObjectProjectedBytes = assertSafeSum(
+      baseObjectProjectedBytes,
+      ledgerHeadroomBytes,
+      "databaseSizeBytes + requestedStorageBytes + ledgerPageHeadroomBytes",
+    );
     if (
+      preWriteObjectProjectedBytes > perObjectStorageBytesCap ||
       assertSafeSum(
         otherObjectsStoredBytes,
-        objectProjectedBytes,
-        "accountStoredBytes + requestedStorageBytes",
+        preWriteObjectProjectedBytes,
+        "accountStoredBytes + requestedStorageBytes + ledgerPageHeadroomBytes",
       ) > req.storageBytesCap
     ) {
-      throw new SqlBudgetAbort("storage_bytes", current);
+      const snapshot: DurableObjectSqlUsage = hasSpendCountersTable(storage.sql)
+        ? readSnapshotFromSql(storage.sql, req.period)
+        : {
+            period: req.period,
+            requests: 0,
+            gbSecondsMilli: 0,
+            gbSeconds: 0,
+            sqlRowsRead: 0,
+            sqlRowsWritten: 0,
+            alarms: 0,
+            databaseSizeBytes: preWriteDbSize,
+          };
+      throw new SqlBudgetAbort("storage_bytes", snapshot);
     }
+
+    ensureDurableObjectSpendCountersTable(storage);
+    const current = readSnapshotFromSql(storage.sql, req.period);
 
     // Validate uncapped alarms overflow before any counter mutation.
     assertSafeSum(current.alarms, req.alarms, "alarms");
@@ -987,7 +1032,7 @@ export function reserveDurableObjectSqlBudget(
       }
     }
 
-    // Write only after all checks pass (and inside transactionSync when available).
+    // Write only after all checks pass inside storage.transactionSync.
     const nextRequests =
       req.requests > 0
         ? upsertSqlCounter(
@@ -1081,10 +1126,7 @@ export function reserveDurableObjectSqlBudget(
   };
 
   try {
-    const used =
-      typeof storage.transactionSync === "function"
-        ? storage.transactionSync(runAttempt)
-        : runAttempt();
+    const used = storage.transactionSync(runAttempt);
     return {
       allowed: true,
       status: 200,
