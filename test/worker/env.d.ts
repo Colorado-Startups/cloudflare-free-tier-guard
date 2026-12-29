@@ -78,6 +78,9 @@ interface DurableObjectStorage {
 
 interface DurableObjectState {
   readonly storage: DurableObjectStorage;
+  acceptWebSocket(ws: WebSocket, tags?: string[]): void;
+  getWebSockets(tag?: string): WebSocket[];
+  setWebSocketAutoResponse?(pair: unknown): void;
 }
 
 interface DurableObjectId {

@@ -46,6 +46,7 @@ const EXPECTED_EXPORTS = [
   "./backup",
   "./durable-objects",
   "./artifacts",
+  "./link",
   "./platform",
   "./edge",
 ];
@@ -269,7 +270,7 @@ function main() {
     const installedPkgRoot = join(consumerDir, "node_modules", ...pkg.name.split("/"));
     assertRuntimePurity(installedPkgRoot);
 
-    // Runtime ESM import smoke test across all 9 package.json exports.
+    // Runtime ESM import smoke test across all 10 package.json exports.
     const runtimeSmoke = `
 import assert from "node:assert/strict";
 import {
@@ -337,6 +338,18 @@ import {
   reserveArtifactsD1Ops,
   validateArtifactsIdentifier,
 } from "@colorado-startups/cloudflare-free-tier-guard/artifacts";
+import {
+  DEFAULT_LINK_LIMITS,
+  HibernatingLinkRelayController,
+  createHibernatingLinkRelay,
+  createLinkJsonRpcErrorResponse,
+  filterRelayHeaders,
+  normalizeLinkLimits,
+  parseLinkFrame,
+  signLinkNonce,
+  validateLinkClientFrame,
+  verifyLinkNonce,
+} from "@colorado-startups/cloudflare-free-tier-guard/link";
 import {
   D1_FREE_TIER_LIMITS,
   KV_FREE_TIER_LIMITS,
@@ -478,6 +491,17 @@ assert.equal(typeof HibernatingLinkRelay, "function");
 assert.equal(typeof createLinkRelay, "function");
 assert.equal(typeof checkOriginAndCsrf, "function");
 assert.equal(typeof readBoundedBody, "function");
+
+assert.equal(DEFAULT_LINK_LIMITS.maxBodyBytes, 512 * 1024);
+assert.equal(typeof HibernatingLinkRelayController, "function");
+assert.equal(typeof createHibernatingLinkRelay, "function");
+assert.equal(typeof createLinkJsonRpcErrorResponse, "function");
+assert.equal(typeof filterRelayHeaders, "function");
+assert.equal(typeof normalizeLinkLimits, "function");
+assert.equal(typeof parseLinkFrame, "function");
+assert.equal(typeof validateLinkClientFrame, "function");
+assert.equal(typeof signLinkNonce, "function");
+assert.equal(typeof verifyLinkNonce, "function");
 `;
 
     execFileSync(process.execPath, ["--input-type=module", "-e", runtimeSmoke], {
@@ -485,7 +509,7 @@ assert.equal(typeof readBoundedBody, "function");
       encoding: "utf8",
     });
 
-    // Strict TypeScript NodeNext and Bundler resolution checks across all 9 exports.
+    // Strict TypeScript NodeNext and Bundler resolution checks across all 10 exports.
     const typeSmokeSource = `
 import {
   CLOUDFLARE_FREE_TIER_LIMITS,
@@ -544,6 +568,14 @@ import {
   type ArtifactsBudgetResult,
   type ArtifactsD1OpsReservationResult,
 } from "@colorado-startups/cloudflare-free-tier-guard/artifacts";
+import {
+  DEFAULT_LINK_LIMITS,
+  createHibernatingLinkRelay,
+  parseLinkFrame,
+  validateLinkClientFrame,
+  type HibernatingLinkRelayInstance,
+  type HibernatingLinkRelayOptions,
+} from "@colorado-startups/cloudflare-free-tier-guard/link";
 import {
   createPlatformBudgetExceededResponse,
   evaluateD1Guard,
@@ -633,6 +665,12 @@ export type CheckTypes = {
   platformWfUsed: typeof getWorkflowD1StepsUsed;
   relayClass: typeof HibernatingLinkRelay;
   relayFactory: typeof createLinkRelay;
+  linkLimits: typeof DEFAULT_LINK_LIMITS;
+  linkRelayFactory: typeof createHibernatingLinkRelay;
+  linkRelayInstance: HibernatingLinkRelayInstance;
+  linkRelayOptions: HibernatingLinkRelayOptions;
+  linkParseFrame: typeof parseLinkFrame;
+  linkValidateFrame: typeof validateLinkClientFrame;
   agentCard: typeof buildAgentCard;
   serverCard: typeof buildServerCard;
   mcpApp: typeof buildMcpAppUiResource;
