@@ -65,7 +65,6 @@ Apply `RESEND_GUARD_MIGRATION_SQL` to D1 for standalone slot-only mode, and keep
 
 ```ts
 import {
-  deleteResendMemberContact,
   getResendCapacitySnapshot,
   seedResendInventory,
   sendResendEmail,
@@ -88,14 +87,6 @@ await syncSlotResendContactGuarded(
   { slotMode: "standalone" },
 );
 
-// Verified deletion: releases the capacity slot only after Resend confirms deletion.
-await deleteResendMemberContact(
-  env.DB,
-  env,
-  { email: "founder@example.org" },
-  { slotMode: "standalone" },
-);
-
 // Transactional email: bypasses contact-slot reservation.
 await sendResendEmail(env.RESEND_API_KEY, {
   from: "auth@example.org",
@@ -104,6 +95,19 @@ await sendResendEmail(env.RESEND_API_KEY, {
   text: "Use this link to sign in.",
   html: "<p>Use this link to sign in.</p>",
 });
+```
+
+For explicit contact removal, release the capacity slot only after Resend confirms deletion:
+
+```ts
+import { deleteResendMemberContact } from "@colorado-startups/cloudflare-free-tier-guard/resend";
+
+await deleteResendMemberContact(
+  env.DB,
+  env,
+  { email: "departing@example.org" },
+  { slotMode: "standalone" },
+);
 ```
 
 ## 3. D1 + R2 Backup & SHA-256 Restore Drill
