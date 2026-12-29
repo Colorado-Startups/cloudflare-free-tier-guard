@@ -23,6 +23,6 @@
 
 ## Residual Risks
 
-- All `P0`, `P1`, `P2`, and `P3` GitHub Issues are closed (`0` open issues across `#34`-`#36`, `#38`-`#41`, `#43`-`#46`, and `#25`).
-- Remaining roadmap cards (`CFG-6` through `CFG-11`) on Board #57 cover Artifacts, Durable Objects, standalone `./link` extraction, KV/D1/Cron/Workflows guards, unified headroom alerts, and release packaging.
+- All `P0`, `P1`, `P2`, and `P3` security and bug issues from the initial audit (`#34`-`#36`, `#38`-`#41`, `#43`-`#46`, and `#25`) are closed; `1` non-blocking follow-up issue remains open ([#53](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/issues/53): pre-flight ledger page headroom bound, requiring `transactionSync` on post-write `databaseSize` rechecks).
+- Remaining roadmap cards on Board #57: `CFG-6` (Artifacts guard), `CFG-8` (standalone `./link` relay), `CFG-9` (KV/D1/Cron/Workflows guards), `CFG-10` (unified headroom snapshot and alerts), plus `CFG-11` npmjs.org OIDC publish (repo pipeline merged in [#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49)).
 - Open non-blocking follow-ups from PRs `#35`, `#36`, `#41`, `#43`, and `#46`: persisting verified re-opt-in intent across reconciliation retries, evaluating backup FK checks under SQLite column affinity/collation, handling 100-column cyclic `INTEGER PRIMARY KEY` tables in `restoreRowsToStage`, dashboard-side preconditions when callers opt into `allowGateway: true` (standard billing gateway, cache-hit accounting, gateway retries `0`), and handling `ENOTDIR` in `tools/check-dashes.mjs` if a tracked directory is replaced by a regular file without staging.
