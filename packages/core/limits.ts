@@ -41,6 +41,10 @@ export interface DurableObjectsFreeTierLimits {
   readonly storageGbSafeCap: number;
   readonly storageBytesLimit: number;
   readonly storageBytesSafeCap: number;
+  readonly perObjectStorageGbLimit: number;
+  readonly perObjectStorageGbSafeCap: number;
+  readonly perObjectStorageBytesLimit: number;
+  readonly perObjectStorageBytesSafeCap: number;
   readonly maxClassesPerAccount: number;
   readonly safeClassesCap: number;
   readonly alarmWallTimeSecondsMax: number;
@@ -103,6 +107,10 @@ export const CLOUDFLARE_FREE_TIER_LIMITS: CloudflareFreeTierLimits = Object.free
     storageGbSafeCap: 4.5,
     storageBytesLimit: 5_000_000_000,
     storageBytesSafeCap: 4_500_000_000,
+    perObjectStorageGbLimit: 1,
+    perObjectStorageGbSafeCap: 0.9,
+    perObjectStorageBytesLimit: 1_000_000_000,
+    perObjectStorageBytesSafeCap: 900_000_000,
     maxClassesPerAccount: 100,
     safeClassesCap: 90,
     alarmWallTimeSecondsMax: 900,

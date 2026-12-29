@@ -8,6 +8,7 @@ import {
   DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS,
   DURABLE_OBJECT_SPEND_METERS,
   DURABLE_OBJECT_SQL_LEDGER_READS,
+  DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT,
   DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER,
   canScheduleAlarm,
   createDurableObjectBudgetExceededResponse,
@@ -99,6 +100,10 @@ test("CLOUDFLARE_FREE_TIER_LIMITS.durableObjects is deeply frozen with verified 
   assert.equal(limits.storageGbSafeCap, 4.5);
   assert.equal(limits.storageBytesLimit, 5_000_000_000);
   assert.equal(limits.storageBytesSafeCap, 4_500_000_000);
+  assert.equal(limits.perObjectStorageGbLimit, 1);
+  assert.equal(limits.perObjectStorageGbSafeCap, 0.9);
+  assert.equal(limits.perObjectStorageBytesLimit, 1_000_000_000);
+  assert.equal(limits.perObjectStorageBytesSafeCap, 900_000_000);
   assert.equal(limits.maxClassesPerAccount, 100);
   assert.equal(limits.safeClassesCap, 90);
   assert.equal(limits.alarmWallTimeSecondsMax, 900);
@@ -111,6 +116,7 @@ test("CLOUDFLARE_FREE_TIER_LIMITS.durableObjects is deeply frozen with verified 
   assert.equal(DURABLE_OBJECT_DEFAULT_MEMORY_MB, 128);
   assert.equal(DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS, 60_000);
   assert.equal(DURABLE_OBJECT_SQL_LEDGER_READS, 5);
+  assert.equal(DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT, 2);
   assert.equal(DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER, 2);
   assert.equal(Object.isFrozen(DURABLE_OBJECT_SPEND_METERS), true);
 
@@ -382,7 +388,7 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
   assert.equal(ok.used.requests, 1);
   assert.equal(ok.used.gbSecondsMilli, 125);
   assert.equal(ok.used.gbSeconds, 0.125);
-  assert.equal(ok.used.sqlRowsRead, 55); // 50 + 5 ledger reads
+  assert.equal(ok.used.sqlRowsRead, 65); // 50 + 5 snapshot reads + 5 * 2 upsert reads
   assert.equal(ok.used.sqlRowsWritten, 15); // 5 + 10 ledger writes
   assert.equal(ok.used.alarms, 1);
   assert.equal(ok.used.databaseSizeBytes, 1_000);
@@ -421,20 +427,20 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
   assert.equal(storageDenied.breachedMetric, "storage_bytes");
   assert.deepEqual(getDurableObjectSqlUsage(storage, FIXED_NOW), ok.used);
 
-  // Multi-object account-wide storage check: two 2 GB objects + third growing 900 MB -> 1.1 GB blocked.
-  const thirdDo = createMockSqlStorage({ databaseSize: 900_000_000 });
+  // Multi-object account-wide storage check: two 2 GB objects + third growing 400 MB -> 600 MB blocked.
+  const thirdDo = createMockSqlStorage({ databaseSize: 400_000_000 });
   const accountDenied = reserveDurableObjectSqlBudget(thirdDo, {
     requests: 1,
     requestedStorageBytes: 200_000_000,
-    perObjectStorageBytesCap: 2_000_000_000, // fits per-object
-    otherObjectsStoredBytes: 4_000_000_000, // 4.0 + 0.9 + 0.2 = 5.1 GB > 4.5 GB account cap
+    perObjectStorageBytesCap: 900_000_000, // fits <= 1 GB Free per-object limit
+    otherObjectsStoredBytes: 4_000_000_000, // 4.0 + 0.4 + 0.2 = 4.6 GB > 4.5 GB account cap
     now: FIXED_NOW,
   });
   assert.equal(accountDenied.allowed, false);
   assert.equal(accountDenied.breachedMetric, "storage_bytes");
   assert.equal(getDurableObjectSqlUsage(thirdDo, FIXED_NOW).requests, 0);
 
-  // Missing or > 5 GB perObjectStorageBytesCap fails closed with RangeError.
+  // Missing or > 1 GB Workers Free per-object cap fails closed with RangeError.
   assert.throws(
     () => reserveDurableObjectSqlBudget(storage, { requests: 1, now: FIXED_NOW }),
     RangeError,
@@ -443,7 +449,8 @@ test("reserveDurableObjectSqlBudget counts ledger reads/writes, rolls back on br
     () =>
       reserveDurableObjectSqlBudget(storage, {
         requests: 1,
-        perObjectStorageBytesCap: CLOUDFLARE_FREE_TIER_LIMITS.durableObjects.storageBytesLimit + 1,
+        perObjectStorageBytesCap:
+          CLOUDFLARE_FREE_TIER_LIMITS.durableObjects.perObjectStorageBytesLimit + 1,
         now: FIXED_NOW,
       }),
     RangeError,
@@ -550,4 +557,55 @@ test("regression guards: milli-GB-s exact roundtrip, missing databaseSize cap, u
   assert.equal(captured[0].values[1], "2026-12-28");
   assert.equal(captured[0].values[2], 2);
   assert.equal(captured[0].values[3], Number.MAX_SAFE_INTEGER);
+
+  // Post-write databaseSize growth (from inserting new daily counter rows) rolls back the transaction.
+  let selectCount = 0;
+  let dbSizeNow = 1_000;
+  const rows = new Map();
+  const growingStorage = {
+    sql: {
+      get databaseSize() {
+        return dbSizeNow;
+      },
+      exec(query, ...bindings) {
+        const trimmed = query.trim();
+        if (trimmed.startsWith("CREATE TABLE")) return { toArray: () => [] };
+        if (trimmed.startsWith("SELECT used")) {
+          selectCount += 1;
+          const key = `${bindings[0]}\u0000${bindings[1]}`;
+          return rows.has(key) ? { toArray: () => [{ used: rows.get(key) }] } : { toArray: () => [] };
+        }
+        if (trimmed.startsWith("INSERT INTO spend_counters")) {
+          const key = `${bindings[0]}\u0000${bindings[1]}`;
+          const next = (rows.get(key) ?? 0) + bindings[2];
+          rows.set(key, next);
+          dbSizeNow = 1_000 + 4_096; // simulates SQLite allocating a page during ledger insert
+          return { toArray: () => [{ used: next }] };
+        }
+        throw new Error(`Unexpected SQL: ${query}`);
+      },
+    },
+    transactionSync(closure) {
+      const backup = new Map(rows);
+      try {
+        return closure();
+      } catch (err) {
+        rows.clear();
+        for (const [k, v] of backup.entries()) rows.set(k, v);
+        dbSizeNow = 1_000;
+        throw err;
+      }
+    },
+  };
+  const grownDenied = reserveDurableObjectSqlBudget(growingStorage, {
+    requests: 1,
+    perObjectStorageBytesCap: 2_000,
+    now: FIXED_NOW,
+  });
+  assert.equal(grownDenied.allowed, false);
+  assert.equal(grownDenied.breachedMetric, "storage_bytes");
+  assert.equal(grownDenied.used.requests, 0);
+  // Denial returns cached pre-write snapshot instead of reading a second snapshot (5 SELECTs, not 10).
+  assert.equal(selectCount, 5);
+  assert.equal(rows.size, 0);
 });

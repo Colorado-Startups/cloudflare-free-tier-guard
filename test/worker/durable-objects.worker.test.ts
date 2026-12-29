@@ -6,6 +6,7 @@ import {
   DO_SPEND_COUNTERS_MIGRATION_SQL,
   DURABLE_OBJECT_SPEND_METERS,
   DURABLE_OBJECT_SQL_LEDGER_READS,
+  DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT,
   DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER,
   reserveDurableObjectD1Budget,
   type DurableObjectSqlReservationResult,
@@ -92,8 +93,9 @@ describe("Durable Objects free-tier guard in workerd", () => {
     expect(resetRes.status).toBe(200);
 
     // 5 upserts (requests, gbSeconds, rowsRead, rowsWritten, alarms):
-    // ledger reads = 5, ledger writes = 5 * 2 = 10 -> charged reads = 30, writes = 14.
-    const expectedReads = 25 + DURABLE_OBJECT_SQL_LEDGER_READS;
+    // ledger reads = 5 + 5 * 2 = 15, ledger writes = 5 * 2 = 10 -> charged reads = 40, writes = 14.
+    const expectedReads =
+      25 + DURABLE_OBJECT_SQL_LEDGER_READS + 5 * DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT;
     const expectedWrites = 4 + 5 * DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER;
 
     const okRes = await SELF.fetch("https://example.test/do/reserve?name=cfg7-test", {

@@ -26,6 +26,8 @@ export const DURABLE_OBJECT_MIN_ALARM_INTERVAL_MS = DO_LIMITS.minAlarmIntervalMs
 export const DURABLE_OBJECT_SQL_LEDGER_WRITES_PER_METER = 2;
 /** Number of `SELECT` counter lookups performed by `reserveDurableObjectSqlBudget` before writing. */
 export const DURABLE_OBJECT_SQL_LEDGER_READS = 5;
+/** Conservative worst-case SQLite row reads per `spend_counters` upsert (PK lookup + conflict row). */
+export const DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT = 2;
 
 export const DURABLE_OBJECT_SPEND_METERS = Object.freeze({
   requests: "do_requests",
@@ -192,9 +194,14 @@ export interface DurableObjectReservationInput {
 }
 
 export interface DurableObjectSqlReservationInput extends DurableObjectReservationInput {
-  /** Mandatory explicit per-object SQLite storage cap (must be <= 5 GB platform limit). */
+  /** Mandatory explicit per-object SQLite storage cap (must be <= 1 GB Workers Free limit). */
   readonly perObjectStorageBytesCap: number;
-  /** Optional known storage bytes held by all other Durable Objects in the account. */
+  /**
+   * Optional point-in-time snapshot of storage bytes held by all other Durable Objects
+   * in the account. This is NOT a cross-DO distributed hold: for concurrent growth,
+   * allocate fixed `perObjectStorageBytesCap` slices summing to <= 4.5 GB or serialize
+   * growth externally through a shared account ledger.
+   */
   readonly otherObjectsStoredBytes?: number | undefined;
 }
 
@@ -709,16 +716,20 @@ function upsertSqlCounter(
   return used;
 }
 
+function readDatabaseSizeBytes(sql: DurableObjectSqlStorageLike): number | null {
+  return typeof sql.databaseSize === "number" &&
+    Number.isFinite(sql.databaseSize) &&
+    sql.databaseSize >= 0
+    ? Math.ceil(sql.databaseSize)
+    : null;
+}
+
 function readSnapshotFromSql(sql: DurableObjectSqlStorageLike, period: string): DurableObjectSqlUsage {
   const requests = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.requests, period);
   const gbSecondsMilli = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.gbSecondsMilli, period);
   const sqlRowsRead = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.sqlRowsRead, period);
   const sqlRowsWritten = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.sqlRowsWritten, period);
   const alarms = readSqlCounter(sql, DURABLE_OBJECT_SPEND_METERS.alarms, period);
-  const databaseSizeBytes =
-    typeof sql.databaseSize === "number" && Number.isFinite(sql.databaseSize) && sql.databaseSize >= 0
-      ? Math.ceil(sql.databaseSize)
-      : null;
   return {
     period,
     requests,
@@ -727,7 +738,7 @@ function readSnapshotFromSql(sql: DurableObjectSqlStorageLike, period: string): 
     sqlRowsRead,
     sqlRowsWritten,
     alarms,
-    databaseSizeBytes,
+    databaseSizeBytes: readDatabaseSizeBytes(sql),
   };
 }
 
@@ -836,14 +847,22 @@ function normalizeReservation(input: DurableObjectReservationInput): NormalizedR
 }
 
 class SqlBudgetAbort extends Error {
-  constructor(readonly metric: DurableObjectBudgetMetric) {
+  constructor(
+    readonly metric: DurableObjectBudgetMetric,
+    readonly snapshot: DurableObjectSqlUsage,
+  ) {
     super(`Durable Object budget exceeded: ${metric}`);
   }
 }
 
 /**
  * Atomically checks storage size and reserves daily Durable Object meters inside
- * `storage.sql` (`spend_counters` compatible). Rolls back all mutations if any meter breaches.
+ * `storage.sql` (`spend_counters` compatible). Rolls back all mutations if any meter
+ * or post-write `databaseSize` breaches.
+ *
+ * Note: `otherObjectsStoredBytes` is a point-in-time snapshot, not a cross-DO hold.
+ * For repeated-429 / high-volume paths, prefer `reserveDurableObjectD1Budget()` so
+ * denied requests do not consume metered DO SQLite reads.
  */
 export function reserveDurableObjectSqlBudget(
   storage: DurableObjectStorageLike,
@@ -854,9 +873,9 @@ export function reserveDurableObjectSqlBudget(
     input.perObjectStorageBytesCap,
     "perObjectStorageBytesCap",
   );
-  if (perObjectStorageBytesCap > DO_LIMITS.storageBytesLimit) {
+  if (perObjectStorageBytesCap > DO_LIMITS.perObjectStorageBytesLimit) {
     throw new RangeError(
-      `perObjectStorageBytesCap must not exceed ${DO_LIMITS.storageBytesLimit} bytes`,
+      `perObjectStorageBytesCap must not exceed ${DO_LIMITS.perObjectStorageBytesLimit} bytes`,
     );
   }
   const otherObjectsStoredBytes = assertNonNegativeSafeInteger(
@@ -875,7 +894,12 @@ export function reserveDurableObjectSqlBudget(
     (req.requests > 0 ? 1 : 0) + (req.gbSecondsMilli > 0 ? 1 : 0) + (req.alarms > 0 ? 1 : 0);
   const totalUpserts = hasAnyMeter ? extraMeters + 2 : 0; // +2 for sql_rows_read and sql_rows_written
   const effectiveRowsRead = hasAnyMeter
-    ? assertSafeSum(req.sqlRowsRead, DURABLE_OBJECT_SQL_LEDGER_READS, "sqlRowsRead + ledgerReads")
+    ? assertSafeSum(
+        req.sqlRowsRead,
+        DURABLE_OBJECT_SQL_LEDGER_READS +
+          totalUpserts * DURABLE_OBJECT_SQL_LEDGER_READS_PER_UPSERT,
+        "sqlRowsRead + ledgerReads",
+      )
     : 0;
   const effectiveRowsWritten = hasAnyMeter
     ? assertSafeSum(
@@ -894,7 +918,7 @@ export function reserveDurableObjectSqlBudget(
       "databaseSizeBytes + requestedStorageBytes",
     );
     if (objectProjectedBytes > perObjectStorageBytesCap) {
-      throw new SqlBudgetAbort("storage_bytes");
+      throw new SqlBudgetAbort("storage_bytes", current);
     }
     if (
       assertSafeSum(
@@ -903,7 +927,7 @@ export function reserveDurableObjectSqlBudget(
         "accountStoredBytes + requestedStorageBytes",
       ) > req.storageBytesCap
     ) {
-      throw new SqlBudgetAbort("storage_bytes");
+      throw new SqlBudgetAbort("storage_bytes", current);
     }
 
     // Validate uncapped alarms overflow before any counter mutation.
@@ -959,7 +983,7 @@ export function reserveDurableObjectSqlBudget(
 
     for (const check of checks) {
       if (assertSafeSum(check.used, check.amount, check.metric) > check.cap) {
-        throw new SqlBudgetAbort(check.metric);
+        throw new SqlBudgetAbort(check.metric, current);
       }
     }
 
@@ -974,7 +998,7 @@ export function reserveDurableObjectSqlBudget(
             req.requestsCap,
           )
         : current.requests;
-    if (nextRequests === null) throw new SqlBudgetAbort("requests");
+    if (nextRequests === null) throw new SqlBudgetAbort("requests", current);
 
     const nextGbMilli =
       req.gbSecondsMilli > 0
@@ -986,7 +1010,7 @@ export function reserveDurableObjectSqlBudget(
             req.gbSecondsMilliCap,
           )
         : current.gbSecondsMilli;
-    if (nextGbMilli === null) throw new SqlBudgetAbort("gb_seconds");
+    if (nextGbMilli === null) throw new SqlBudgetAbort("gb_seconds", current);
 
     const nextRowsRead =
       effectiveRowsRead > 0
@@ -998,7 +1022,7 @@ export function reserveDurableObjectSqlBudget(
             req.sqlRowsReadCap,
           )
         : current.sqlRowsRead;
-    if (nextRowsRead === null) throw new SqlBudgetAbort("sql_rows_read");
+    if (nextRowsRead === null) throw new SqlBudgetAbort("sql_rows_read", current);
 
     const nextRowsWritten =
       effectiveRowsWritten > 0
@@ -1010,7 +1034,7 @@ export function reserveDurableObjectSqlBudget(
             req.sqlRowsWrittenCap,
           )
         : current.sqlRowsWritten;
-    if (nextRowsWritten === null) throw new SqlBudgetAbort("sql_rows_written");
+    if (nextRowsWritten === null) throw new SqlBudgetAbort("sql_rows_written", current);
 
     const nextAlarms =
       req.alarms > 0
@@ -1022,7 +1046,27 @@ export function reserveDurableObjectSqlBudget(
             req.alarmsCap ?? Number.MAX_SAFE_INTEGER,
           )
         : current.alarms;
-    if (nextAlarms === null) throw new SqlBudgetAbort("alarms");
+    if (nextAlarms === null) throw new SqlBudgetAbort("alarms", current);
+
+    // Recheck post-write databaseSize inside transactionSync so ledger page growth cannot breach caps.
+    const postWriteDbSize = readDatabaseSizeBytes(storage.sql);
+    const postWriteProjected = assertSafeSum(
+      postWriteDbSize ?? 0,
+      req.requestedStorageBytes,
+      "postWriteDatabaseSizeBytes + requestedStorageBytes",
+    );
+    if (postWriteProjected > perObjectStorageBytesCap) {
+      throw new SqlBudgetAbort("storage_bytes", current);
+    }
+    if (
+      assertSafeSum(
+        otherObjectsStoredBytes,
+        postWriteProjected,
+        "accountStoredBytes + requestedStorageBytes",
+      ) > req.storageBytesCap
+    ) {
+      throw new SqlBudgetAbort("storage_bytes", current);
+    }
 
     return {
       period: req.period,
@@ -1032,7 +1076,7 @@ export function reserveDurableObjectSqlBudget(
       sqlRowsRead: nextRowsRead,
       sqlRowsWritten: nextRowsWritten,
       alarms: nextAlarms,
-      databaseSizeBytes: current.databaseSizeBytes,
+      databaseSizeBytes: postWriteDbSize,
     };
   };
 
@@ -1057,7 +1101,7 @@ export function reserveDurableObjectSqlBudget(
         breachedMetric: err.metric,
         period: req.period,
         retryAfterSeconds: secondsUntilUtcMidnight(req.now),
-        used: readSnapshotFromSql(storage.sql, req.period),
+        used: err.snapshot,
       };
     }
     throw err;
