@@ -44,12 +44,14 @@ All `*_SPEND_COUNTERS_MIGRATION_SQL` constants create the exact same idempotent 
 | `ARTIFACTS_SPEND_COUNTERS_MIGRATION_SQL` | `./artifacts` | D1 | Alias of `SPEND_COUNTERS_MIGRATION_SQL` |
 | `PLATFORM_SPEND_COUNTERS_MIGRATION_SQL` | `./platform` | D1 | Alias of `SPEND_COUNTERS_MIGRATION_SQL` |
 | `TELEMETRY_SPEND_COUNTERS_MIGRATION_SQL` | `./telemetry` | D1 | Alias of `SPEND_COUNTERS_MIGRATION_SQL` |
+| `EMAIL_SUPPRESSIONS_MIGRATION_SQL` | `./resend` | D1 | Component DDL for append-only SHA-256 `email_suppressions` (included in `RESEND_GUARD_MIGRATION_SQL`) |
+| `RESEND_CONTACT_SLOTS_MIGRATION_SQL` | `./resend` | D1 | Component DDL for `resend_contact_slots` (included in `RESEND_GUARD_MIGRATION_SQL`) |
 | `RESEND_GUARD_MIGRATION_SQL` | `./resend` | D1 | Standalone slot-only mode (`email_suppressions` + `resend_contact_slots` with `member_id` and `remote_observed_at`) |
 | `RESEND_MEMBER_SYNC_SCHEMA_SQL` | `./resend` | D1 | Shared mode (`community_members` + `member_preferences`); apply alongside `RESEND_GUARD_MIGRATION_SQL` |
 | `RESEND_CONTACT_SLOTS_LEDGER_ALTER_SQL` | `./resend` | D1 | Upgrade an existing pre-`CFG-12` `resend_contact_slots` table to add `member_id` + index |
 | `RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL` | `./resend` | D1 | Upgrade an existing `CFG-12` `resend_contact_slots` table to add `remote_observed_at` |
 | `RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL` | `./resend` | D1 | Upgrade an existing `community_members` table to add `email_normalized`, index, and invalidation trigger |
-| `RESEND_MEMBER_LEASE_ALTER_SQL` | `./resend` | D1 | Upgrade an existing `community_members` table to add expiring lease columns |
+| `RESEND_MEMBER_LEASE_ALTER_SQL` | `./resend` | D1 | Upgrade an existing `community_members` table to add expiring lease columns (also appends `RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL`) |
 
 ## 1. Workers AI + Atomic D1 Neuron Cap
 
@@ -485,7 +487,7 @@ Both `moduleResolution: "NodeNext"` and `moduleResolution: "Bundler"` are verifi
   4. Run `seedResendInventory()` once to populate hash-only rows for any pre-existing remote Resend contacts, keeping `RESEND_FREE_CONTACT_CAP = 950`.
 - **Durable Objects (`./durable-objects`):** `reserveDurableObjectSqlBudget()` requires `storage.transactionSync` at compile time and runtime; read-only/DDL helpers use `DurableObjectSqlOnlyStorageLike`.
 - **Workflows (`./platform`):** Pass `requestedInstanceSteps: 0` when calling `evaluateWorkflowGuard()` for operations such as `step.sleep` that bill daily steps without counting against the `1,024` per-instance limit.
-- **Root barrel collision rule:** Root `.` re-exports `escapeHtml` from `./resend`. Import `escapeHtml` from `@colorado-startups/cloudflare-free-tier-guard/edge` if you specifically need the `./edge` variant.
+- **Root barrel collision rule:** Root `.` re-exports `escapeHtml(value: string)` from `./resend`. Both variants escape `&<>"'` identically; import `escapeHtml(value: unknown)` from `@colorado-startups/cloudflare-free-tier-guard/edge` if you need the wider `unknown` input signature.
 
 ## 12. Verification & OIDC Trusted Publishing Release Runbook
 

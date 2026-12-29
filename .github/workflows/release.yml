@@ -105,7 +105,12 @@ jobs:
           npm run test:unit
           npm run test:worker
           npm run check:pack
-          npm publish --dry-run
+          PKG_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          if [[ "$PKG_VERSION" == *-* ]]; then
+            npm publish --dry-run --tag next
+          else
+            npm publish --dry-run
+          fi
           npm audit --omit=dev --audit-level=high
 
   publish-npm:

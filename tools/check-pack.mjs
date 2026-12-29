@@ -169,12 +169,12 @@ function assertRuntimePurity(packageRoot) {
     const raw = readFileSync(file, "utf8");
     const code = stripJsComments(raw);
     assert.equal(
-      /(?:from|import\s*\(|require\s*\()\s*["']node:/.test(code),
+      /(?:from|(?<!\.)\bimport(?:\s*\()?|(?<!\.)\brequire\s*\()\s*["']node:/.test(code),
       false,
       `${file} must not import node:* modules`,
     );
     assert.equal(
-      /(?:from|import\s*\(|require\s*\()\s*["']cloudflare:/.test(code),
+      /(?:from|(?<!\.)\bimport(?:\s*\()?|(?<!\.)\brequire\s*\()\s*["']cloudflare:/.test(code),
       false,
       `${file} must not import cloudflare:* modules`,
     );
@@ -222,9 +222,9 @@ function main() {
   for (const [subpath, spec] of Object.entries(pkg.exports)) {
     assert.ok(spec && typeof spec === "object", `Invalid export entry for ${subpath}`);
     assert.equal(
-      Object.keys(spec)[0],
-      "types",
-      `Export ${subpath} must declare "types" before "default" for TypeScript NodeNext resolution`,
+      Object.keys(spec).join(","),
+      "types,default",
+      `Export ${subpath} must declare exactly "types" before "default" for TypeScript NodeNext resolution`,
     );
     assert.equal(typeof spec.types, "string", `Export ${subpath} types must be a string`);
     assert.equal(typeof spec.default, "string", `Export ${subpath} default must be a string`);
