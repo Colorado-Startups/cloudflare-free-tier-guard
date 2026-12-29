@@ -47,6 +47,7 @@ const EXPECTED_EXPORTS = [
   "./durable-objects",
   "./artifacts",
   "./link",
+  "./platform",
   "./edge",
 ];
 
@@ -269,7 +270,7 @@ function main() {
     const installedPkgRoot = join(consumerDir, "node_modules", ...pkg.name.split("/"));
     assertRuntimePurity(installedPkgRoot);
 
-    // Runtime ESM import smoke test across all 8 package.json exports.
+    // Runtime ESM import smoke test across all 10 package.json exports.
     const runtimeSmoke = `
 import assert from "node:assert/strict";
 import {
@@ -349,6 +350,23 @@ import {
   validateLinkClientFrame,
   verifyLinkNonce,
 } from "@colorado-startups/cloudflare-free-tier-guard/link";
+import {
+  D1_FREE_TIER_LIMITS,
+  KV_FREE_TIER_LIMITS,
+  PLATFORM_SPEND_COUNTERS_MIGRATION_SQL,
+  PLATFORM_SPEND_METERS,
+  WORKERS_FREE_TIER_LIMITS,
+  WORKFLOWS_FREE_TIER_LIMITS,
+  createPlatformBudgetExceededResponse,
+  evaluateD1Guard,
+  evaluateKvDailyGuard,
+  evaluateWorkersAccountGuard,
+  evaluateWorkflowGuard,
+  getKvD1DailyUsage,
+  getWorkflowD1StepsUsed,
+  reserveKvD1DailyOps,
+  reserveWorkflowD1Steps,
+} from "@colorado-startups/cloudflare-free-tier-guard/platform";
 import {
   HibernatingLinkRelay,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -430,6 +448,40 @@ assert.equal(
 assert.equal(typeof reserveArtifactsD1Ops, "function");
 assert.equal(typeof getArtifactsD1OpsUsed, "function");
 
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.cronTriggersPerAccountLimit, 5);
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.workersPerAccountLimit, 100);
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workers.staticAssetsPerVersionLimit, 20_000);
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.maxDatabaseBytesLimit, 500_000_000);
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.d1.databasesPerAccountLimit, 10);
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.kv.writesPerDayLimit, 1_000);
+assert.equal(CLOUDFLARE_FREE_TIER_LIMITS.workflows.stepsPerDayLimit, 3_000);
+assert.equal(KV_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.kv);
+assert.equal(D1_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.d1);
+assert.equal(WORKFLOWS_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.workflows);
+assert.equal(WORKERS_FREE_TIER_LIMITS, CLOUDFLARE_FREE_TIER_LIMITS.workers);
+assert.equal(PLATFORM_SPEND_METERS.kvWrites, "kv_writes");
+assert.equal(typeof PLATFORM_SPEND_COUNTERS_MIGRATION_SQL, "string");
+assert.equal(evaluateKvDailyGuard({ usedWrites: 0, requestedWrites: 1 }).allowed, true);
+assert.equal(evaluateD1Guard({ databaseBytes: 0, requestedStorageBytes: 1 }).allowed, true);
+assert.equal(evaluateWorkflowGuard({ usedStepsToday: 0, requestedSteps: 1 }).allowed, true);
+assert.equal(
+  evaluateWorkersAccountGuard({ cronTriggers: 4, requestedCronTriggers: 1 }).allowed,
+  false,
+);
+assert.equal(
+  createPlatformBudgetExceededResponse({
+    allowed: false,
+    status: 429,
+    breachedMetric: "writes_per_day",
+    retryAfterSeconds: 60,
+  }).status,
+  429,
+);
+assert.equal(typeof reserveKvD1DailyOps, "function");
+assert.equal(typeof getKvD1DailyUsage, "function");
+assert.equal(typeof reserveWorkflowD1Steps, "function");
+assert.equal(typeof getWorkflowD1StepsUsed, "function");
+
 assert.equal(Array.isArray(SUPPORTED_PROTOCOL_VERSIONS), true);
 assert.equal(typeof createMcpWorkerHandler, "function");
 assert.equal(typeof buildServerCard, "function");
@@ -457,7 +509,7 @@ assert.equal(typeof verifyLinkNonce, "function");
       encoding: "utf8",
     });
 
-    // Strict TypeScript NodeNext and Bundler resolution checks across all 8 exports.
+    // Strict TypeScript NodeNext and Bundler resolution checks across all 10 exports.
     const typeSmokeSource = `
 import {
   CLOUDFLARE_FREE_TIER_LIMITS,
@@ -469,6 +521,8 @@ import {
   checkWorkerdRuntimeCompatibility,
   createBudgetExceededResponse,
   type CloudflareFreeTierLimits,
+  type KvFreeTierLimits,
+  type WorkflowsFreeTierLimits,
 } from "@colorado-startups/cloudflare-free-tier-guard/core";
 import {
   createMeteredWorkersAiBinding,
@@ -522,6 +576,21 @@ import {
   type HibernatingLinkRelayInstance,
   type HibernatingLinkRelayOptions,
 } from "@colorado-startups/cloudflare-free-tier-guard/link";
+import {
+  createPlatformBudgetExceededResponse,
+  evaluateD1Guard,
+  evaluateKvDailyGuard,
+  evaluateWorkersAccountGuard,
+  evaluateWorkflowGuard,
+  getKvD1DailyUsage,
+  getWorkflowD1StepsUsed,
+  reserveKvD1DailyOps,
+  reserveWorkflowD1Steps,
+  type D1GuardResult,
+  type KvDailyGuardResult,
+  type WorkersAccountGuardResult,
+  type WorkflowGuardResult,
+} from "@colorado-startups/cloudflare-free-tier-guard/platform";
 import {
   HibernatingLinkRelay,
   buildAgentCard,
@@ -579,6 +648,21 @@ export type CheckTypes = {
   artifactsReserve: typeof reserveArtifactsD1Ops;
   artifactsReserveResult: ArtifactsD1OpsReservationResult;
   artifactsId: typeof validateArtifactsIdentifier;
+  kvLimitsType: KvFreeTierLimits;
+  workflowsLimitsType: WorkflowsFreeTierLimits;
+  platformExceeded: typeof createPlatformBudgetExceededResponse;
+  platformKv: typeof evaluateKvDailyGuard;
+  platformKvResult: KvDailyGuardResult;
+  platformD1: typeof evaluateD1Guard;
+  platformD1Result: D1GuardResult;
+  platformWorkflow: typeof evaluateWorkflowGuard;
+  platformWorkflowResult: WorkflowGuardResult;
+  platformWorkers: typeof evaluateWorkersAccountGuard;
+  platformWorkersResult: WorkersAccountGuardResult;
+  platformKvReserve: typeof reserveKvD1DailyOps;
+  platformKvUsed: typeof getKvD1DailyUsage;
+  platformWfReserve: typeof reserveWorkflowD1Steps;
+  platformWfUsed: typeof getWorkflowD1StepsUsed;
   relayClass: typeof HibernatingLinkRelay;
   relayFactory: typeof createLinkRelay;
   linkLimits: typeof DEFAULT_LINK_LIMITS;

@@ -12,9 +12,11 @@ export {
   type CloudflareFreeTierLimits,
   type D1FreeTierLimits,
   type DurableObjectsFreeTierLimits,
+  type KvFreeTierLimits,
   type R2FreeTierLimits,
   type ResendFreeTierLimits,
   type WorkerdCompatibilityReport,
   type WorkersAiFreeTierLimits,
   type WorkersFreeTierLimits,
+  type WorkflowsFreeTierLimits,
 } from "./limits.js";

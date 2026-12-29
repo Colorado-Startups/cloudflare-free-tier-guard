@@ -11,13 +11,86 @@ export interface WorkersAiFreeTierLimits {
 
 export interface WorkersFreeTierLimits {
   readonly requestsPerDay: number;
+  readonly requestsPerDaySafeCap: number;
   readonly cpuMsPerInvocation: number;
+  readonly cronTriggersPerAccountLimit: number;
+  readonly cronTriggersPerAccountSafeCap: number;
+  readonly workersPerAccountLimit: number;
+  readonly workersPerAccountSafeCap: number;
+  readonly staticAssetsPerVersionLimit: number;
+  readonly staticAssetsPerVersionSafeCap: number;
+  readonly resetUtc: "00:00";
+  readonly quotaExceededStatus: 429;
+  readonly costUsd: 0;
 }
 
 export interface D1FreeTierLimits {
   readonly storageGb: number;
+  readonly storageGbSafeCap: number;
+  readonly accountStorageBytesLimit: number;
+  readonly accountStorageBytesSafeCap: number;
+  readonly maxDatabaseMbLimit: number;
+  readonly maxDatabaseMbSafeCap: number;
+  readonly maxDatabaseBytesLimit: number;
+  readonly maxDatabaseBytesSafeCap: number;
+  readonly databasesPerAccountLimit: number;
+  readonly databasesPerAccountSafeCap: number;
   readonly rowsReadPerDay: number;
+  readonly rowsReadPerDaySafeCap: number;
   readonly rowsWrittenPerDay: number;
+  readonly rowsWrittenPerDaySafeCap: number;
+  readonly queriesPerInvocationLimit: number;
+  readonly boundParamsPerQueryLimit: number;
+  readonly maxRowBytesLimit: number;
+  readonly timeTravelDays: number;
+  readonly resetUtc: "00:00";
+  readonly quotaExceededStatus: 429;
+  readonly costUsd: 0;
+}
+
+export interface KvFreeTierLimits {
+  readonly readsPerDayLimit: number;
+  readonly readsPerDaySafeCap: number;
+  readonly writesPerDayLimit: number;
+  readonly writesPerDaySafeCap: number;
+  readonly writesPerSecondPerKeyLimit: number;
+  readonly deletesPerDayLimit: number;
+  readonly deletesPerDaySafeCap: number;
+  readonly listsPerDayLimit: number;
+  readonly listsPerDaySafeCap: number;
+  readonly storageGbLimit: number;
+  readonly storageGbSafeCap: number;
+  readonly storageBytesLimit: number;
+  readonly storageBytesSafeCap: number;
+  readonly maxNamespacesPerAccount: number;
+  readonly safeNamespacesCap: number;
+  readonly maxKeyBytes: number;
+  readonly maxMetadataBytes: number;
+  readonly maxValueMib: number;
+  readonly maxValueBytes: number;
+  readonly resetUtc: "00:00";
+  readonly quotaExceededStatus: 429;
+  readonly costUsd: 0;
+}
+
+export interface WorkflowsFreeTierLimits {
+  readonly stepsPerDayLimit: number;
+  readonly stepsPerDaySafeCap: number;
+  readonly maxStepsPerInstance: number;
+  readonly safeStepsPerInstanceCap: number;
+  readonly maxPersistedStateMbPerInstance: number;
+  readonly safePersistedStateMbPerInstanceCap: number;
+  readonly maxPersistedStateBytesPerInstance: number;
+  readonly safePersistedStateBytesPerInstanceCap: number;
+  readonly maxConcurrentInstancesPerAccount: number;
+  readonly safeConcurrentInstancesCap: number;
+  readonly maxSubrequestsPerInstance: number;
+  readonly safeSubrequestsPerInstanceCap: number;
+  readonly completedStateRetentionDays: number;
+  readonly cpuMsPerStep: number;
+  readonly resetUtc: "00:00";
+  readonly quotaExceededStatus: 429;
+  readonly costUsd: 0;
 }
 
 export interface R2FreeTierLimits {
@@ -96,6 +169,8 @@ export interface CloudflareFreeTierLimits {
   readonly workersAi: WorkersAiFreeTierLimits;
   readonly workers: WorkersFreeTierLimits;
   readonly d1: D1FreeTierLimits;
+  readonly kv: KvFreeTierLimits;
+  readonly workflows: WorkflowsFreeTierLimits;
   readonly r2: R2FreeTierLimits;
   readonly durableObjects: DurableObjectsFreeTierLimits;
   readonly artifacts: ArtifactsFreeTierLimits;
@@ -118,12 +193,83 @@ export const CLOUDFLARE_FREE_TIER_LIMITS: CloudflareFreeTierLimits = Object.free
   }),
   workers: Object.freeze({
     requestsPerDay: 100_000,
+    requestsPerDaySafeCap: 90_000,
     cpuMsPerInvocation: 10,
+    cronTriggersPerAccountLimit: 5,
+    cronTriggersPerAccountSafeCap: 4,
+    workersPerAccountLimit: 100,
+    workersPerAccountSafeCap: 90,
+    staticAssetsPerVersionLimit: 20_000,
+    staticAssetsPerVersionSafeCap: 18_000,
+    resetUtc: "00:00",
+    quotaExceededStatus: 429,
+    costUsd: 0,
   }),
   d1: Object.freeze({
     storageGb: 5,
+    storageGbSafeCap: 4.5,
+    accountStorageBytesLimit: 5_000_000_000,
+    accountStorageBytesSafeCap: 4_500_000_000,
+    maxDatabaseMbLimit: 500,
+    maxDatabaseMbSafeCap: 450,
+    maxDatabaseBytesLimit: 500_000_000,
+    maxDatabaseBytesSafeCap: 450_000_000,
+    databasesPerAccountLimit: 10,
+    databasesPerAccountSafeCap: 9,
     rowsReadPerDay: 5_000_000,
+    rowsReadPerDaySafeCap: 4_500_000,
     rowsWrittenPerDay: 100_000,
+    rowsWrittenPerDaySafeCap: 90_000,
+    queriesPerInvocationLimit: 1_000,
+    boundParamsPerQueryLimit: 100,
+    maxRowBytesLimit: 2_000_000,
+    timeTravelDays: 7,
+    resetUtc: "00:00",
+    quotaExceededStatus: 429,
+    costUsd: 0,
+  }),
+  kv: Object.freeze({
+    readsPerDayLimit: 100_000,
+    readsPerDaySafeCap: 90_000,
+    writesPerDayLimit: 1_000,
+    writesPerDaySafeCap: 900,
+    writesPerSecondPerKeyLimit: 1,
+    deletesPerDayLimit: 1_000,
+    deletesPerDaySafeCap: 900,
+    listsPerDayLimit: 1_000,
+    listsPerDaySafeCap: 900,
+    storageGbLimit: 1,
+    storageGbSafeCap: 0.9,
+    storageBytesLimit: 1_000_000_000,
+    storageBytesSafeCap: 900_000_000,
+    maxNamespacesPerAccount: 1_000,
+    safeNamespacesCap: 900,
+    maxKeyBytes: 512,
+    maxMetadataBytes: 1_024,
+    maxValueMib: 25,
+    maxValueBytes: 26_214_400,
+    resetUtc: "00:00",
+    quotaExceededStatus: 429,
+    costUsd: 0,
+  }),
+  workflows: Object.freeze({
+    stepsPerDayLimit: 3_000,
+    stepsPerDaySafeCap: 2_700,
+    maxStepsPerInstance: 1_024,
+    safeStepsPerInstanceCap: 920,
+    maxPersistedStateMbPerInstance: 100,
+    safePersistedStateMbPerInstanceCap: 90,
+    maxPersistedStateBytesPerInstance: 100_000_000,
+    safePersistedStateBytesPerInstanceCap: 90_000_000,
+    maxConcurrentInstancesPerAccount: 100,
+    safeConcurrentInstancesCap: 90,
+    maxSubrequestsPerInstance: 50,
+    safeSubrequestsPerInstanceCap: 45,
+    completedStateRetentionDays: 3,
+    cpuMsPerStep: 10,
+    resetUtc: "00:00",
+    quotaExceededStatus: 429,
+    costUsd: 0,
   }),
   r2: Object.freeze({
     storageGbLimit: 10,

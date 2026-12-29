@@ -20,6 +20,7 @@ npm install @colorado-startups/cloudflare-free-tier-guard
 | `@colorado-startups/cloudflare-free-tier-guard/durable-objects` | SQLite Durable Object daily, storage, class, alarm cadence, and atomic `spend_counters` guards |
 | `@colorado-startups/cloudflare-free-tier-guard/artifacts` | Cloudflare Artifacts daily ops ratio weighting, storage/push/file/object/repo caps, naming guard, and atomic D1 ops ledger |
 | `@colorado-startups/cloudflare-free-tier-guard/link` | Standalone hibernating Durable Object WebSocket `/link` relay decoupled from auth via injected hooks |
+| `@colorado-startups/cloudflare-free-tier-guard/platform` | Workers KV, D1 row/size/query/param, Workflows step/state/concurrency, and Workers Cron Trigger/account guards with atomic D1 ledgers |
 | `@colorado-startups/cloudflare-free-tier-guard/edge` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A `agent-card.json`, MCP Apps, `/link` relay |
 
 ## 1. Workers AI + Atomic D1 Neuron Cap
@@ -278,6 +279,55 @@ export class LinkRelayDO {
   webSocketClose(ws: WebSocket) {
     this.relay.webSocketClose(ws);
   }
+}
+```
+
+## 8. Workers KV, D1, Cron Trigger, and Workflows Guards
+
+```ts
+import {
+  createPlatformBudgetExceededResponse,
+  evaluateD1Guard,
+  evaluateWorkersAccountGuard,
+  reserveKvD1DailyOps,
+  reserveWorkflowD1Steps,
+} from "@colorado-startups/cloudflare-free-tier-guard/platform";
+
+export async function guardPlatformAction(
+  db: D1Database,
+  account: { cronTriggers: number; databaseBytes: number; pendingWriteBytes: number },
+): Promise<Response | null> {
+  const cron = evaluateWorkersAccountGuard({
+    cronTriggers: account.cronTriggers,
+    requestedCronTriggers: 1, // safe cap: 4 of 5 Cron Triggers/account
+  });
+  if (!cron.allowed) {
+    return createPlatformBudgetExceededResponse(cron);
+  }
+
+  const d1 = evaluateD1Guard({
+    databaseBytes: account.databaseBytes,
+    requestedStorageBytes: account.pendingWriteBytes, // safe cap: 450 MB of 500 MB/DB
+  });
+  if (!d1.allowed) {
+    return createPlatformBudgetExceededResponse(d1);
+  }
+
+  const kv = await reserveKvD1DailyOps(db, {
+    reads: 1,
+    writes: 1, // safe cap: 900 of 1,000 writes/day (atomic across meters)
+  });
+  if (!kv.allowed) {
+    return createPlatformBudgetExceededResponse(kv);
+  }
+
+  const wf = await reserveWorkflowD1Steps(db, {
+    steps: 2, // safe cap: 2,700 of 3,000 steps/day
+  });
+  if (!wf.allowed) {
+    return createPlatformBudgetExceededResponse(wf);
+  }
+  return null;
 }
 ```
 
