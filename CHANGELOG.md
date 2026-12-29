@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to `@colorado-startups/cloudflare-free-tier-guard` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Versioning Policy
+
+- Pre-1.0 (`0.x.y`): minor bumps may introduce breaking changes; patch bumps are backwards-compatible fixes.
+- Starting at `1.0.0`: follows [Semantic Versioning 2.0.0](https://semver.org/).
+- Git release tags use the form `vX.Y.Z` and must match `package.json` `version`.
+
+## [Unreleased]
+
+## [0.1.2] - 2026-12-28
+
+First npmjs.org OIDC Trusted Publishing release of `@colorado-startups/cloudflare-free-tier-guard` (`CFG-11`). Existing git tags and GitHub Releases `v0.1.0` (`a533fc6`) and `v0.1.1` (`e0114b8`) remain immutable for existing tarball consumers.
+
+### Added
+
+- **`tools/check-pack.mjs` (`npm run check:pack`)**: Verifies zero runtime dependencies, exact `package.json` `exports` (`.js` + `.d.ts`) and required root files, zero leaked forbidden paths, clean tarball install without `.npmrc`, zero `node:`/`process.`/`Buffer.` references in packed `dist/packages/**/*.js`, runtime ESM imports across all 6 exports, and strict TypeScript `NodeNext` and `Bundler` resolution (`skipLibCheck: false`). Supports both npm 11 array and npm 12 object `npm pack --json` output.
+- **`.github/workflows/release.yml`**: Tag-triggered (`v*`) and `workflow_dispatch` release pipeline with pinned action SHAs, gitleaks `8.30.1` SHA-256-checked secret scan, full `check:dashes`/`typecheck`/`build`/`test:unit`/`test:worker`/`check:pack`/`npm audit` verification, OIDC Trusted Publishing (`id-token: write`, `--provenance`, zero stored npm tokens, no `setup-node` `registry-url` placeholder), and idempotent GitHub Release creation from `CHANGELOG.md`.
+- **`docs/adoption.md`**: Copy-paste Worker integration guide covering install, subpath table, Workers AI + D1 Neuron caps, Resend `950`-contact cap and suppression, D1 + R2 backup and SHA-256 drill, and hardened `/mcp`, server-card, and agent-card handlers.
+- **`CHANGELOG.md`**: Keep a Changelog history and SemVer versioning policy.
+- **`package.json` & `.github/workflows/ci.yml`**: Added `publishConfig.access = "public"`, `homepage`, `bugs`, `CHANGELOG.md` in `files`, and `check:pack` script; wired `tools/**`, `CHANGELOG.md`, and `npm run check:pack` into CI.
+
+## [0.1.1] - 2026-12-27
+
+### Fixed
+
+- Restored the Web-Standard `Uint8Array.prototype.toBase64()` fast-path in `bytesToBase64()` (with chunked `btoa` fallback, zero `node:*`/`Buffer`/`process` usage) so 1 MiB audio transcription stays well under the `10` ms Cloudflare Workers Free Tier CPU limit ([#48](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/48)).
+
+## [0.1.0] - 2026-12-27
+
+Initial GitHub Release covering `CFG-1` through `CFG-5` and hardening passes (`#34`-`#47`).
+
+| Milestone | PRs | Summary |
+| --- | --- | --- |
+| `CFG-1` | [#1](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/1), [#38](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/38), [#46](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/46), [#2](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/2) | Bootstrap repo, deeply frozen limits, fail-closed `evaluateFreeTierCap()`, `workerd` CI harness, trusted base-branch secret-scan, tracked-file `check-dashes`, dev-dep bumps |
+| `CFG-2` | [#4](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/4), [#34](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/34), [#39](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/39), [#43](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/43) | Atomic D1 `spend_counters` Neuron caps, `reserveD1BudgetAll()`, SSE `tapSseUsage()`, image/speech metering, opt-in `allowGateway`, refusal release, zero-retry AI client, Llama Guard 3 verifier |
+| `CFG-3` | [#5](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/5), [#35](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/35), [#40](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/40), [#44](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/44) | Resend `950`-contact cap, `60`s lease guard, standalone slot-only mode, Unicode `email_normalized` matching, append-only SHA-256 `email_suppressions`, RFC 5322 MIME builder |
+| `CFG-4` | [#6](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/6), [#36](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/36), [#41](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/41), [#45](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/45) | Configurable D1 + R2 backup Workflow, `9` GB / `100k` Class A pre-write guards, true SQLite rowid paging, SCC cyclic FK staging, FTS5 rebuild, `sqlite_sequence` verification, zero-egress SHA-256 drills |
+| `CFG-5` | [#22](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/22) | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay |
+
+### Added
+
+- **Core (`./core`)**: `CLOUDFLARE_FREE_TIER_LIMITS`, `RESEND_FREE_TIER_LIMITS`, `evaluateFreeTierCap()`, `createBudgetExceededResponse()`, and `checkWorkerdRuntimeCompatibility()`.
+- **Workers AI (`./workers-ai`)**: Atomic D1 spend reservations (`reserveD1Budget()`, `reserveD1BudgetAll()`, `adjustD1Budget()`), `createMeteredWorkersAiBinding()`, `createWorkersAiClient()`, `tapSseUsage()`, non-PRC model catalog, `parseLlamaGuardVerdict()`, and `checkGrounding()`.
+- **Resend (`./resend`)**: `syncResendContactGuarded()`, `syncSlotResendContactGuarded()`, `reconcilePendingResendPreferences()`, `backfillMemberNormalizedEmails()`, `recordEmailSuppression()`, SQL migrations, and `buildRawPlainTextEmail()`.
+- **Backup (`./backup`)**: `runBackup()`, `runDrill()`, `runRestore()`, `pruneRuns()`, `backupConfigProblems()`, `createBackupWorkflowStepAdapter()`, `verifyBackupConsistency()`, and `sqlite_sequence` helpers.
+- **Edge (`./edge`)**: `createMcpWorkerHandler()`, `createServerCardHandler()`, `createAgentCardHandler()`, `buildMcpAppCardHtml()`, `HibernatingLinkRelay`, security headers, CSRF/body/rate gates, and PRC host blocking.
+
+### Security
+
+- Trusted base-branch `secret-scan` extraction on PRs (`#38`), fail-closed conservative Neuron worst-case bounds and unbilled-refusal release (`#34`, `#39`, `#43`), capacity preservation on uncertain Resend failures and strict MIME/RFC 2047 validation (`#35`, `#40`, `#44`), and pre-write R2 budget enforcement with streaming PK/FK/sequence verification (`#36`, `#41`, `#45`).

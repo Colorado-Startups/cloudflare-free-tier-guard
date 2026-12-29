@@ -1,0 +1,157 @@
+# Adoption Guide
+
+Copy-paste recipes for consuming `@colorado-startups/cloudflare-free-tier-guard` inside Cloudflare Workers (`workerd`) with zero runtime dependencies.
+
+## Install
+
+```bash
+npm install @colorado-startups/cloudflare-free-tier-guard
+```
+
+## Subpath Exports
+
+| Subpath | Purpose |
+| --- | --- |
+| `@colorado-startups/cloudflare-free-tier-guard` | Barrel re-exporting all modules |
+| `@colorado-startups/cloudflare-free-tier-guard/core` | Frozen limits, `evaluateFreeTierCap()`, `createBudgetExceededResponse()`, runtime check |
+| `@colorado-startups/cloudflare-free-tier-guard/workers-ai` | Atomic D1 `spend_counters` Neuron cap, metered `env.AI`, SSE usage tap, zero-retry client, safety guards |
+| `@colorado-startups/cloudflare-free-tier-guard/resend` | Lease-guarded `950`-contact D1 sync, append-only SHA-256 suppressions, RFC 5322 MIME builder |
+| `@colorado-startups/cloudflare-free-tier-guard/backup` | Configurable D1 + R2 backup Workflow, pre-write R2 caps, SHA-256 scratch restore drills |
+| `@colorado-startups/cloudflare-free-tier-guard/edge` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A `agent-card.json`, MCP Apps, `/link` relay |
+
+## 1. Workers AI + Atomic D1 Neuron Cap
+
+Apply `SPEND_COUNTERS_MIGRATION_SQL` to your D1 database once, then wrap `env.AI`:
+
+```ts
+import { createBudgetExceededResponse } from "@colorado-startups/cloudflare-free-tier-guard/core";
+import {
+  BudgetExhaustedError,
+  DEFAULT_SAFE_DAILY_NEURON_CAP,
+  createMeteredWorkersAiBinding,
+  type WorkersAiBindingLike,
+} from "@colorado-startups/cloudflare-free-tier-guard/workers-ai";
+
+export async function handleChat(
+  env: { AI: WorkersAiBindingLike; DB: D1Database },
+  prompt: string,
+): Promise<Response> {
+  const ai = createMeteredWorkersAiBinding(env.AI, env.DB, {
+    dailyNeuronCap: DEFAULT_SAFE_DAILY_NEURON_CAP, // 9,000 of 10,000 free Neurons/day
+  });
+
+  try {
+    const result = await ai.run("@cf/meta/llama-3.2-3b-instruct", { prompt });
+    return Response.json(result);
+  } catch (err) {
+    if (err instanceof BudgetExhaustedError) {
+      return createBudgetExceededResponse(err.meter, {
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
+    throw err;
+  }
+}
+```
+
+## 2. Resend 950-Contact Cap & Suppression
+
+Apply `RESEND_GUARD_MIGRATION_SQL` to D1 for standalone slot-only mode, and keep marketing contact syncs separate from user-requested transactional auth emails:
+
+```ts
+import {
+  sendResendEmail,
+  syncSlotResendContactGuarded,
+} from "@colorado-startups/cloudflare-free-tier-guard/resend";
+
+// Marketing contact sync: enforces 950 cap, 60s lease, and SHA-256 suppression ledger.
+await syncSlotResendContactGuarded(
+  env.DB,
+  env, // { RESEND_API_KEY, RESEND_AUDIENCE_ID }
+  { email: "founder@example.org" },
+  { slotMode: "standalone" },
+);
+
+// Transactional email: bypasses contact-slot reservation.
+await sendResendEmail(env.RESEND_API_KEY, {
+  from: "auth@example.org",
+  to: "founder@example.org",
+  subject: "Sign-in link",
+  text: "Use this link to sign in.",
+  html: "<p>Use this link to sign in.</p>",
+});
+```
+
+## 3. D1 + R2 Backup & SHA-256 Restore Drill
+
+```ts
+import {
+  createBackupWorkflowStepAdapter,
+  digestBody,
+  runBackup,
+  runDrill,
+  runIdAt,
+  type BackupEnv,
+  type BackupTools,
+  type WorkflowStepLike,
+} from "@colorado-startups/cloudflare-free-tier-guard/backup";
+
+export async function runNightlyBackup(env: BackupEnv, step: WorkflowStepLike) {
+  const backupStep = createBackupWorkflowStepAdapter(step);
+  const tools: BackupTools = { hash: digestBody, now: () => Date.now() };
+  const run = runIdAt(new Date(), "nightly");
+  const options = { sources: ["uploads"] };
+
+  const backup = await runBackup(env, backupStep, run, tools, options);
+  return runDrill(env, backupStep, backup.run, tools, options);
+}
+```
+
+## 4. Hardened `/mcp`, Server Card, and Agent Card
+
+```ts
+import {
+  createAgentCardHandler,
+  createMcpWorkerHandler,
+  createServerCardHandler,
+} from "@colorado-startups/cloudflare-free-tier-guard/edge";
+
+const handleMcp = createMcpWorkerHandler({
+  server: { name: "example-mcp", version: "1.0.0" },
+  tools: [],
+  corsOrigins: ["https://example.org"],
+});
+
+const handleServerCard = createServerCardHandler({
+  default: {
+    name: "example/example-mcp",
+    title: "Example MCP",
+    description: "Zero-dollar Workers MCP edge.",
+    version: "1.0.0",
+    remoteUrl: "https://example.org/mcp",
+  },
+});
+
+const handleAgentCard = createAgentCardHandler({
+  slug: "example-agent",
+  name: "Example Agent",
+  role: "assistant",
+  description: "Zero-dollar Workers MCP edge.",
+  version: "1.0.0",
+  url: "https://example.org/mcp",
+});
+```
+
+## Verification & Release Checks
+
+```bash
+npm run check:dashes
+npm run typecheck
+npm run build
+npm run test:unit
+npm run test:worker
+npm run check:pack
+npm publish --dry-run
+```
+
+GitHub Releases and npmjs.org publishes run automatically on `vX.Y.Z` tags matching `package.json` via `.github/workflows/release.yml` using OIDC Trusted Publishing (`--provenance`, zero stored npm tokens).

@@ -25,7 +25,9 @@ jobs:
         npm audit --omit=dev --audit-level=high
       standard-paths: |
         packages/**
+        tools/**
         test/**
+        CHANGELOG.md
         package.json
         package-lock.json
         tsconfig*.json
@@ -34,4 +36,5 @@ jobs:
       standard: |
         npm run build
         npm run test:worker
+        npm run check:pack
       timeout: 20
