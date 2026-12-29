@@ -41,6 +41,10 @@
       "types": "./dist/packages/platform/index.d.ts",
       "default": "./dist/packages/platform/index.js"
     },
+    "./telemetry": {
+      "types": "./dist/packages/telemetry/index.d.ts",
+      "default": "./dist/packages/telemetry/index.js"
+    },
     "./edge": {
       "types": "./dist/packages/edge/index.d.ts",
       "default": "./dist/packages/edge/index.js"
