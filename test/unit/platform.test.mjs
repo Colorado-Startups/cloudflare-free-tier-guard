@@ -1027,6 +1027,89 @@ test("evaluateMultiWorkerRoomPreflight detects topology, zero-cron, workers, d1,
   assert.equal(gbCeil.checks.backupAlarm?.allowed, false);
   assert.ok(gbCeil.findings.some((f) => f.domain === "backup_alarm" && f.metric === "gb_seconds"));
 
+  // Late-day preflight still catches full-day recurring alarm overruns (e.g. 1/min * 100 writes = 144k/day)
+  const lateDayOverrun = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "backup" }],
+    backupAlarm: {
+      intervalMs: 60_000,
+      activeObjects: 1,
+      estimatedDurationMsPerAlarm: 100,
+      estimatedSqlRowsWrittenPerAlarm: 100,
+    },
+    now: FIXED_NOW,
+  });
+  assert.equal(lateDayOverrun.allowed, false);
+  assert.equal(lateDayOverrun.checks.backupAlarm?.allowed, false);
+  assert.ok(
+    lateDayOverrun.findings.some(
+      (f) => f.domain === "backup_alarm" && f.metric === "sql_rows_written",
+    ),
+  );
+  assert.equal(lateDayOverrun.retryAfterSeconds, 3_600);
+
+  // Low memoryMb override cannot understate billed 128 MB Durable Object compute
+  const lowMemOverride = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "backup" }],
+    backupAlarm: {
+      intervalMs: 60_000,
+      activeObjects: 2,
+      estimatedDurationMsPerAlarm: 40_000,
+      memoryMb: 64,
+    },
+    now: new Date("2026-12-28T00:00:00.000Z"),
+  });
+  assert.equal(lowMemOverride.allowed, false);
+  assert.ok(
+    lowMemOverride.findings.some((f) => f.domain === "backup_alarm" && f.metric === "gb_seconds"),
+  );
+
+  // Unchanged cron schedules on redeploy subtract workers[].existingCronTriggers cleanly
+  const unchangedCronRedeploy = evaluateMultiWorkerRoomPreflight({
+    workers: [
+      {
+        role: "web",
+        isNew: false,
+        triggers: { crons: ["0 * * * *", "0 6 * * *", "0 12 * * *"] },
+        existingCronTriggers: 3,
+      },
+    ],
+    existingAccountCronTriggers: 3,
+    requireZeroCrons: false,
+    now: FIXED_NOW,
+  });
+  assert.equal(unchangedCronRedeploy.allowed, true);
+  assert.equal(unchangedCronRedeploy.checks.workers.remaining.cronTriggers, 4);
+
+  const addedCronRedeploy = evaluateMultiWorkerRoomPreflight({
+    workers: [
+      {
+        role: "web",
+        isNew: false,
+        triggers: { crons: ["0 * * * *", "0 6 * * *", "0 12 * * *", "0 18 * * *", "0 22 * * *"] },
+        existingCronTriggers: 3,
+      },
+    ],
+    existingAccountCronTriggers: 3,
+    requireZeroCrons: false,
+    now: FIXED_NOW,
+  });
+  assert.equal(addedCronRedeploy.allowed, false);
+  assert.ok(
+    addedCronRedeploy.findings.some(
+      (f) => f.domain === "workers" && f.metric === "cron_triggers_per_account",
+    ),
+  );
+
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "web", isNew: false, existingCronTriggers: 4 }],
+        existingAccountCronTriggers: 3,
+        requireZeroCrons: false,
+      }),
+    RangeError,
+  );
+
   // Hardened HTTP 429 response helper
   const resp = createMultiWorkerPreflightExceededResponse(badAlarm);
   assert.equal(resp.status, 429);

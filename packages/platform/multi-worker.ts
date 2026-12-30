@@ -120,6 +120,7 @@ export interface MultiWorkerPreflightWorker {
   readonly name?: string | undefined;
   readonly triggers?: { readonly crons?: readonly unknown[] | undefined } | undefined;
   readonly cronTriggers?: number | undefined;
+  readonly existingCronTriggers?: number | undefined;
   readonly staticAssetFiles?: number | undefined;
   readonly projectedRequestsPerDay?: number | undefined;
   readonly isNew?: boolean | undefined;
@@ -466,6 +467,7 @@ export function evaluateMultiWorkerRoomPreflight(
 
   let newWorkers = 0;
   let roomCronTriggers = 0;
+  let replacedRoomCronTriggers = 0;
   let maxStaticAssetFiles = 0;
   let projectedDailyRequests = 0;
   const seenNames = new Set<string>();
@@ -523,6 +525,19 @@ export function evaluateMultiWorkerRoomPreflight(
     const workerCrons = explicitCronCount ?? triggerCronCount ?? 0;
     roomCronTriggers = assertSafeSum(roomCronTriggers, workerCrons, "roomCronTriggers");
 
+    const workerExistingCrons =
+      worker.existingCronTriggers !== undefined
+        ? assertNonNegativeSafeInteger(
+            worker.existingCronTriggers,
+            `workers[${i}].existingCronTriggers`,
+          )
+        : 0;
+    replacedRoomCronTriggers = assertSafeSum(
+      replacedRoomCronTriggers,
+      workerExistingCrons,
+      "replacedRoomCronTriggers",
+    );
+
     const staticAssetFiles = assertNonNegativeSafeInteger(
       worker.staticAssetFiles ?? 0,
       `workers[${i}].staticAssetFiles`,
@@ -542,10 +557,17 @@ export function evaluateMultiWorkerRoomPreflight(
     );
   }
 
+  if (replacedRoomCronTriggers > existingAccountCronTriggers) {
+    throw new RangeError(
+      "sum of workers[].existingCronTriggers must not exceed existingAccountCronTriggers",
+    );
+  }
+  const retainedAccountCronTriggers = existingAccountCronTriggers - replacedRoomCronTriggers;
+
   const workersCheck = evaluateWorkersAccountGuard({
     workersCount: existingWorkersCount,
     requestedWorkers: newWorkers,
-    cronTriggers: existingAccountCronTriggers,
+    cronTriggers: retainedAccountCronTriggers,
     requestedCronTriggers: roomCronTriggers,
     staticAssetFiles: maxStaticAssetFiles,
     requestedStaticAssetFiles: 0,
@@ -582,6 +604,10 @@ export function evaluateMultiWorkerRoomPreflight(
   let baselineDoGbSeconds = 0;
   let baselineDoRowsRead = 0;
   let baselineDoRowsWritten = 0;
+  let recurringDoRequests = 0;
+  let recurringDoGbSeconds = 0;
+  let recurringDoRowsRead = 0;
+  let recurringDoRowsWritten = 0;
 
   if (raw.durableObjects !== undefined) {
     const doInput = assertObjectInput(raw.durableObjects, "durableObjects");
@@ -726,6 +752,10 @@ export function evaluateMultiWorkerRoomPreflight(
       requestedSqlRowsWritten,
       "durableObjects.usedSqlRowsWritten + durableObjects.requestedSqlRowsWritten",
     );
+    recurringDoRequests = requestedRequests;
+    recurringDoGbSeconds = requestedGbMilli / 1_000;
+    recurringDoRowsRead = requestedSqlRowsRead;
+    recurringDoRowsWritten = requestedSqlRowsWritten;
   }
 
   let backupAlarmCheck: DurableObjectAlarmScheduleResult | null = null;
@@ -752,6 +782,8 @@ export function evaluateMultiWorkerRoomPreflight(
       alarmInput.memoryMb ?? DURABLE_OBJECT_DEFAULT_MEMORY_MB,
       "backupAlarm.memoryMb",
     );
+    // Cloudflare bills fixed 128 MB Durable Object isolates; never understate compute below 128 MB.
+    const effectiveMemoryMb = Math.max(DURABLE_OBJECT_DEFAULT_MEMORY_MB, memoryMb);
     const minIntervalMs = assertPositiveSafeInteger(
       alarmInput.minIntervalMs ?? MULTI_WORKER_ROOM_BUDGET_PRESET.backupAlarm.minIntervalMs,
       "backupAlarm.minIntervalMs",
@@ -761,15 +793,15 @@ export function evaluateMultiWorkerRoomPreflight(
       "backupAlarm.maxWallTimeMs",
     );
     // Validate per-alarm GB-seconds computation stays finite before calling canScheduleAlarm.
-    estimateDurableObjectGbSeconds({ durationMs: estimatedDurationMsPerAlarm, memoryMb });
+    estimateDurableObjectGbSeconds({ durationMs: estimatedDurationMsPerAlarm, memoryMb: effectiveMemoryMb });
 
-    backupAlarmCheck = canScheduleAlarm({
+    const remainingDayAlarmCheck = canScheduleAlarm({
       intervalMs,
       activeObjects,
       estimatedDurationMsPerAlarm,
       estimatedSqlRowsReadPerAlarm,
       estimatedSqlRowsWrittenPerAlarm,
-      memoryMb,
+      memoryMb: effectiveMemoryMb,
       minIntervalMs,
       maxWallTimeMs,
       usedRequests: baselineDoRequests,
@@ -779,6 +811,49 @@ export function evaluateMultiWorkerRoomPreflight(
       caps: doDailyCaps,
       now,
     });
+
+    // Also validate a full 24-hour UTC day of recurring alarms so late-day preflights
+    // catch schedules that would overrun daily caps on subsequent days.
+    const fullDayStartUtc = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0),
+    );
+    const fullDayAlarmCheck = canScheduleAlarm({
+      intervalMs,
+      activeObjects,
+      estimatedDurationMsPerAlarm,
+      estimatedSqlRowsReadPerAlarm,
+      estimatedSqlRowsWrittenPerAlarm,
+      memoryMb: effectiveMemoryMb,
+      minIntervalMs,
+      maxWallTimeMs,
+      usedRequests: recurringDoRequests,
+      usedGbSeconds: recurringDoGbSeconds,
+      usedSqlRowsRead: recurringDoRowsRead,
+      usedSqlRowsWritten: recurringDoRowsWritten,
+      caps: doDailyCaps,
+      now: fullDayStartUtc,
+    });
+
+    const mergedAlarmBreaches = [
+      ...new Set([
+        ...remainingDayAlarmCheck.breachedMetrics,
+        ...fullDayAlarmCheck.breachedMetrics,
+      ]),
+    ];
+    const alarmAllowed = mergedAlarmBreaches.length === 0;
+    backupAlarmCheck = alarmAllowed
+      ? remainingDayAlarmCheck
+      : {
+          ...remainingDayAlarmCheck,
+          allowed: false,
+          status: 429,
+          breachedMetric: mergedAlarmBreaches[0] ?? null,
+          breachedMetrics: mergedAlarmBreaches,
+          retryAfterSeconds: Math.max(
+            remainingDayAlarmCheck.retryAfterSeconds,
+            fullDayAlarmCheck.retryAfterSeconds > 0 ? secondsUntilUtcMidnight(now) : 0,
+          ),
+        };
   }
 
   const findings: MultiWorkerPreflightFinding[] = [];
