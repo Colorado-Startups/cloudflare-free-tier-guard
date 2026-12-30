@@ -17,12 +17,14 @@ import {
   buildMcpAppUiResource,
   buildServerCard,
   checkOriginAndCsrf,
+  classifyMcpClient,
   createAgentCardHandler,
   createMcpWorkerHandler,
   createRateLimiter,
   createServerCardHandler,
   escapeHtml,
   isBlockedPrcHost,
+  isKnownMcpProbe,
   readBoundedBody,
   signLinkNonce,
   timingSafeEqual,
@@ -393,4 +395,95 @@ test("HibernatingLinkRelay handles HMAC auth, streaming head/chunk/end, replacem
   } finally {
     globalThis.WebSocketRequestResponsePair = origPair;
   }
+});
+
+test("onTelemetry captures MCP calls, tool_error, probe classification, and swallows callback errors", async () => {
+  assert.equal(isKnownMcpProbe("SentinelOracle/0.1 (+https://glimind.com/opt-out)"), true);
+  assert.equal(isKnownMcpProbe("Mozilla/5.0 (compatible; Claude-User/1.0)"), false);
+  assert.equal(isKnownMcpProbe("python-httpx/0.28.1", "mcpbeat-probe"), true);
+  assert.equal(classifyMcpClient({ aiClientId: "cursor", clientInfoName: "claude", userAgent: "curl/8.7.1" }), "cursor");
+  assert.equal(classifyMcpClient({ clientInfoName: "Claude Desktop", userAgent: "node" }), "claude-desktop");
+  assert.equal(classifyMcpClient({ userAgent: "Mozilla/5.0 (compatible; Claude-User/1.0)" }), "claude-user");
+  assert.equal(classifyMcpClient({ userAgent: "unknown-agent/1.0" }), "other");
+
+  const events = [];
+  const waitUntilPromises = [];
+  const handler = createMcpWorkerHandler({
+    server: { name: "telemetry-test", version: "1.0.0" },
+    publicDiscovery: true,
+    onTelemetry: async (event) => {
+      events.push(event);
+      if (event.toolName === "boom") {
+        throw new Error("telemetry sink down");
+      }
+    },
+    tools: [
+      {
+        name: "ok_tool",
+        description: "Returns ok",
+        inputSchema: { type: "object", additionalProperties: false },
+        annotations: { title: "OK Tool", readOnlyHint: true },
+        handler: () => ({ ok: true }),
+      },
+      {
+        name: "boom",
+        description: "Returns tool error",
+        inputSchema: { type: "object", additionalProperties: false },
+        annotations: { title: "Boom Tool", readOnlyHint: true },
+        handler: () => ({ content: [{ type: "text", text: "failed" }], isError: true }),
+      },
+    ],
+  });
+
+  const runtimeCtx = { ctx: { waitUntil: (p) => waitUntilPromises.push(p) } };
+  const headers = { "content-type": "application/json", "user-agent": "Mozilla/5.0 (compatible; Claude-User/1.0)" };
+
+  const initRes = await handler(
+    new Request("https://example.org/mcp", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25", clientInfo: { name: "Cursor", version: "1.0" } },
+      }),
+    }),
+    runtimeCtx,
+  );
+  assert.equal(initRes.status, 200);
+
+  const okRes = await handler(
+    new Request("https://example.org/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "SentinelOracle/0.1" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ok_tool", arguments: {} } }),
+    }),
+    runtimeCtx,
+  );
+  assert.equal(okRes.status, 200);
+
+  const boomRes = await handler(
+    new Request("https://example.org/mcp", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "boom", arguments: {} } }),
+    }),
+    runtimeCtx,
+  );
+  assert.equal(boomRes.status, 200);
+
+  await Promise.all(waitUntilPromises);
+  assert.equal(events.length, 3);
+  assert.equal(events[0].method, "initialize");
+  assert.equal(events[0].clientName, "cursor");
+  assert.equal(events[0].isProbe, false);
+  assert.equal(events[0].ok, true);
+  assert.equal(events[1].toolName, "ok_tool");
+  assert.equal(events[1].isProbe, true);
+  assert.equal(events[1].ok, true);
+  assert.equal(events[2].toolName, "boom");
+  assert.equal(events[2].ok, false);
+  assert.equal(events[2].errorType, "tool_error");
+  assert.equal(events[2].httpStatus, 200);
 });
