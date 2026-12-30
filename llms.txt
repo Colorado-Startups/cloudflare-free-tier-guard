@@ -35,9 +35,9 @@
 
 ## Roadmap (Board #57)
 
-- Current version: `1.0.0` (all 11 subpath exports covered by strict SemVer `2.0.0`, `tools/check-pack.mjs` barrel parity and encapsulation checks, and `docs/adoption.md` SQL migrations matrix).
+- Current version: `1.1.0` (all 11 subpath exports covered by strict SemVer `2.0.0`, `tools/check-pack.mjs` barrel parity and encapsulation checks, and `docs/adoption.md` SQL migrations matrix).
 - Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`), `CFG-6` (`#57`), `CFG-7` (`#51`, `#56`), `CFG-8` (`#58`), `CFG-9` (`#59`, `#61`), `CFG-10` (`#63`), `CFG-11` (`#49`, `#65`, `v1.0.0` on npmjs.org with OIDC provenance + GitHub Release), `CFG-12` (`#52`, `#60`), `CFG-13` (`#71`, `#69`), plus MCP telemetry hook (`#70`)
-- In progress: none (all 13 Board #57 roadmap cards `CFG-1` through `CFG-13` are Done; ready for `v1.1.0` release)
+- In progress: none (all 13 Board #57 roadmap cards `CFG-1` through `CFG-13` are Done)
 
 ## Documentation
 

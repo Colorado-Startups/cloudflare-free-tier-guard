@@ -24,7 +24,7 @@ flowchart LR
 | Cloudflare Artifacts | `1,000` ops/day, `100` MB account / `32` MB repo, `64` MiB push, `32` MiB file, `50,000` objects, `1,000` repos | `900` ops/day safe cap, `90` MB / `28` MB storage caps, `100:1` read / `5:1` token ceil weighting, naming guard | `CFG-6` |
 | MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, standalone hibernating WS relay | `CFG-5`, `CFG-8` |
 
-## What Ships Now (`main`: `CFG-1` through `CFG-13`, `v1.0.0` released)
+## What Ships Now (`v1.1.0`: `CFG-1` through `CFG-13`)
 
 | Export / File | Purpose |
 | --- | --- |
@@ -97,7 +97,7 @@ See [`docs/adoption.md`](docs/adoption.md) for the `v1.0.0` adoption guide cover
 | `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Done ([#63](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/63)) |
 | `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | Done ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49), [#65](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/65), [`v1.0.0`](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/releases/tag/v1.0.0) published on [npmjs.org](https://www.npmjs.com/package/@colorado-startups/cloudflare-free-tier-guard) with OIDC provenance) |
 | `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Done ([#52](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/52), [#60](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/60)) |
-| `CFG-13` | Multi-worker room (`web` + `mcp` + DO-alarm `backup`) budget preset and free-tier preflight helper (plus `#69` `external-rebuild` backup mode toward `v1.1.0`) | Done ([#71](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/71), closes [#69](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/issues/69)) |
+| `CFG-13` | Multi-worker room (`web` + `mcp` + DO-alarm `backup`) budget preset and free-tier preflight helper (plus `#69` `external-rebuild` backup mode) | Done ([#71](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/71), closes [#69](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/issues/69)) |
 
 ## Local Checks
 
