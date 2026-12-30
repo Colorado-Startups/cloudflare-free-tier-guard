@@ -103,6 +103,134 @@ export interface McpPromptSpec {
   readonly messages?: readonly Record<string, unknown>[] | undefined;
 }
 
+export interface McpTelemetryEvent {
+  readonly serverName: string;
+  readonly method: string;
+  readonly toolName?: string | undefined;
+  readonly clientName: string;
+  readonly isProbe: boolean;
+  readonly authVia: "none" | "bearer" | "session" | "public_discovery";
+  readonly protocolVersion?: string | undefined;
+  readonly httpStatus: number;
+  readonly ok: boolean;
+  readonly errorType?: string | undefined;
+  readonly durationMs: number;
+}
+
+const KNOWN_MCP_PROBES: readonly string[] = Object.freeze([
+  "sentineloracle",
+  "mcpbeat",
+  "glama/",
+  "contextdogbot",
+  "alalanet-prober",
+  "ainet-probe",
+  "histor/",
+  "sealkeeperbot",
+  "hostedmcpbot",
+  "agentvalcon",
+  "protogrid-probe",
+  "mcptry.com",
+  "smartbench-liveness",
+  "ranksharkbot",
+  "reliability-bureau",
+  "agent-evidence-scanner",
+  "ryft-mcp-census",
+  "agenttoolindex",
+  "everymcp-probe",
+  "mcpstationbot",
+  "bursia-verificador",
+  "burs-ia",
+  "kitscout",
+  "testedmcpbot",
+  "alphaproxy-mcp-probe",
+  "nestdaddy-mcp-directory",
+  "proofbench",
+  "connectorrank",
+  "toolhandbot",
+  "run.zero-mcp-directory",
+  "cyberxyz-mcp-check",
+  "agent-world-probe",
+  "doesitmcp",
+  "mcp-trust-radar",
+  "aive-mcp-endpointprobe",
+]);
+
+const PROTOCOL_VERSION_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function sanitizeClientSlug(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/g, "");
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function sanitizeProtocolVersion(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (DUAL_SPEC_PROTOCOL_VERSIONS.includes(trimmed) || PROTOCOL_VERSION_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function sanitizeResourceUri(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const withoutQuery = raw.split("?")[0]?.split("#")[0] ?? "";
+  const cleaned = withoutQuery
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9:/._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** True when a User-Agent or initialize clientInfo.name matches a known MCP directory/liveness probe. */
+export function isKnownMcpProbe(userAgent: string, clientName?: string | null): boolean {
+  const ua = (userAgent ?? "").toLowerCase();
+  const cn = (clientName ?? "").toLowerCase();
+  for (const probe of KNOWN_MCP_PROBES) {
+    if (ua.includes(probe) || (cn && cn.includes(probe))) return true;
+  }
+  return false;
+}
+
+/** Coarse client bucket with precedence: aiClientId -> initialize clientInfo.name -> UA bucket. */
+export function classifyMcpClient(opts: {
+  readonly aiClientId?: string | null | undefined;
+  readonly clientInfoName?: string | null | undefined;
+  readonly userAgent?: string | null | undefined;
+}): string {
+  const oauthClient = sanitizeClientSlug(opts.aiClientId);
+  if (oauthClient) return oauthClient;
+  const initName = sanitizeClientSlug(opts.clientInfoName);
+  if (initName) return initName;
+  const ua = (opts.userAgent ?? "").toLowerCase();
+  if (!ua) return "other";
+  if (ua.includes("claude-user") || ua.includes("claude")) return "claude-user";
+  if (ua.includes("chatgpt-user") || ua.includes("chatgpt") || ua.includes("openai")) return "chatgpt-user";
+  if (ua.includes("perplexity-user") || ua.includes("perplexity")) return "perplexity-user";
+  if (ua.includes("cursor")) return "cursor";
+  if (ua.includes("antigravity")) return "antigravity";
+  if (ua.includes("opencode")) return "opencode";
+  if (ua.includes("goose")) return "goose";
+  if (ua.includes("vscode") || ua.includes("vs code")) return "vscode";
+  if (ua.includes("python-httpx") || ua.includes("httpx")) return "python-httpx";
+  if (ua.includes("python-requests")) return "python-requests";
+  if (ua.includes("go-http-client")) return "go-http";
+  if (ua.includes("bun/")) return "bun";
+  if (ua.includes("curl/")) return "curl";
+  if (ua === "node" || ua.includes("node/") || ua.includes("undici")) return "node";
+  if (ua.includes("mozilla/")) return "browser";
+  return "other";
+}
+
 export interface McpWorkerHandlerConfig {
   readonly server: { readonly name: string; readonly version: string };
   readonly mcpPath?: string | undefined;
@@ -118,6 +246,7 @@ export interface McpWorkerHandlerConfig {
   readonly rateLimitKey?: ((request: Request) => string) | undefined;
   readonly trustForwardedHeaders?: boolean | undefined;
   readonly cardExtras?: Record<string, unknown> | ((origin: string, ctx: Record<string, unknown>) => Record<string, unknown>) | undefined;
+  readonly onTelemetry?: ((event: McpTelemetryEvent, ctx: Record<string, unknown>) => void | Promise<void>) | undefined;
   readonly tools?: readonly McpToolSpec[] | undefined;
   readonly resources?: readonly McpResourceSpec[] | undefined;
   readonly readResource?: ((uri: string, ctx: Record<string, unknown>) => unknown | Promise<unknown>) | undefined;
@@ -696,7 +825,86 @@ export function createMcpWorkerHandler(
         return rpcError(null, JSONRPC_PARSE_ERROR, "Parse error", 400, {}, respSecurity);
       }
 
+      function emitTelemetry(
+        rpc: Record<string, unknown>,
+        out: { status: number; headers?: Record<string, string>; payload: unknown },
+        startedAt: number,
+      ): void {
+        if (typeof config.onTelemetry !== "function") return;
+        const rpcMethod = typeof rpc.method === "string" ? rpc.method : "unknown";
+        const params = isPlainObject(rpc.params) ? rpc.params : {};
+        const clientInfo = isPlainObject(params.clientInfo) ? params.clientInfo : {};
+        const clientInfoName = typeof clientInfo.name === "string" ? clientInfo.name : null;
+        const ua = request.headers.get("user-agent") ?? "";
+        const authResult = ctx.auth as McpAuthResult | undefined;
+        const authVia = authResult?.via ?? "none";
+        const principal = isPlainObject(authResult?.principal) ? authResult.principal : null;
+        const aiClientId = principal && typeof principal.aiClientId === "string" ? principal.aiClientId : null;
+        const protocolVersion =
+          sanitizeProtocolVersion(out.headers?.["mcp-protocol-version"]) ??
+          sanitizeProtocolVersion(params.protocolVersion) ??
+          sanitizeProtocolVersion(request.headers.get("mcp-protocol-version"));
+        let toolName: string | undefined;
+        if (rpcMethod === "tools/call") {
+          const name = typeof params.name === "string" ? params.name : "";
+          toolName = toolMap.has(name) ? name : "unknown";
+        } else if (rpcMethod === "prompts/get") {
+          const name = typeof params.name === "string" ? params.name : "";
+          toolName = promptMap.has(name) ? name : "unknown";
+        } else if (rpcMethod === "resources/read") {
+          const uri = typeof params.uri === "string" ? params.uri : "";
+          toolName = resourceMap.has(uri)
+            ? sanitizeResourceUri(uri)
+            : typeof config.readResource === "function"
+              ? sanitizeResourceUri(uri)
+              : "unknown";
+        }
+
+        let ok = out.status < 400;
+        let errorType: string | undefined = ok ? undefined : `http_${out.status}`;
+        if (isPlainObject(out.payload)) {
+          if (isPlainObject(out.payload.error)) {
+            ok = false;
+            const code = out.payload.error.code;
+            errorType = typeof code === "number" || typeof code === "string" ? String(code) : "rpc_error";
+          } else if (isPlainObject(out.payload.result) && out.payload.result.isError === true) {
+            ok = false;
+            errorType = "tool_error";
+          }
+        }
+
+        const event: McpTelemetryEvent = {
+          serverName,
+          method: rpcMethod,
+          ...(toolName ? { toolName } : {}),
+          clientName: classifyMcpClient({ aiClientId, clientInfoName, userAgent: ua }),
+          isProbe: isKnownMcpProbe(ua, clientInfoName),
+          authVia,
+          ...(protocolVersion ? { protocolVersion } : {}),
+          httpStatus: out.status,
+          ok,
+          ...(errorType ? { errorType } : {}),
+          durationMs: Math.max(0, Date.now() - startedAt),
+        };
+
+        try {
+          const cb = config.onTelemetry;
+          const task = Promise.resolve()
+            .then(() => cb(event, runtimeCtx))
+            .catch(() => undefined);
+          const nestedCtx = isPlainObject(runtimeCtx.ctx) ? runtimeCtx.ctx : null;
+          if (nestedCtx && typeof nestedCtx.waitUntil === "function") {
+            (nestedCtx.waitUntil as (p: Promise<unknown>) => void)(task);
+          } else if (typeof runtimeCtx.waitUntil === "function") {
+            (runtimeCtx.waitUntil as (p: Promise<unknown>) => void)(task);
+          }
+        } catch {
+          // Telemetry callbacks must never affect MCP responses.
+        }
+      }
+
       async function executeSingle(rpc: unknown): Promise<{ status: number; headers?: Record<string, string>; payload: unknown } | null> {
+        const rpcStartedAt = Date.now();
         if (!isPlainObject(rpc) || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string" || !rpc.method) {
           return {
             status: 400,
@@ -712,6 +920,15 @@ export function createMcpWorkerHandler(
           return null;
         }
 
+        const out = await dispatchSingle(rpc, id);
+        emitTelemetry(rpc, out, rpcStartedAt);
+        return out;
+      }
+
+      async function dispatchSingle(
+        rpc: Record<string, unknown>,
+        id: unknown,
+      ): Promise<{ status: number; headers?: Record<string, string>; payload: unknown }> {
         switch (rpc.method) {
           case "initialize": {
             const params = isPlainObject(rpc.params) ? rpc.params : {};
