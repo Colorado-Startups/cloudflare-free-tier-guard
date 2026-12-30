@@ -5,6 +5,8 @@ import {
   BACKUP_ERROR_CODES,
   BackupError,
   DEFAULT_BACKUP_POLICY,
+  DERIVED_TABLE_MODES,
+  assertValidDerivedMode,
   assertValidMarkerTable,
   backupConfigProblems,
   blobKey,
@@ -17,6 +19,7 @@ import {
   parseBackupParams,
   parseExternalContentFts5,
   parseManifest,
+  rebuildDerivedTables,
   resolveBackupPolicy,
   runIdAt,
   runStarted,
@@ -278,4 +281,37 @@ test("groupRestoreTables keeps acyclic tables unstaged and stages self-referenci
   assert.equal(cyclic.length, 1);
   assert.equal(cyclic[0].staged, true);
   assert.deepEqual(new Set(cyclic[0].tables.map((t) => t.name)), new Set(["teams", "members"]));
+});
+
+test("derivedMode defaults to fts5-rebuild and supports opt-in external-rebuild (#69)", async () => {
+  assert.deepEqual(DERIVED_TABLE_MODES, ["fts5-rebuild", "external-rebuild"]);
+  assert.equal(DEFAULT_BACKUP_POLICY.derivedMode, "fts5-rebuild");
+  assert.equal(assertValidDerivedMode("fts5-rebuild"), "fts5-rebuild");
+  assert.equal(assertValidDerivedMode("external-rebuild"), "external-rebuild");
+  assert.throws(() => assertValidDerivedMode("invalid"), BackupError);
+  assert.equal(resolveBackupPolicy().derivedMode, "fts5-rebuild");
+  assert.equal(resolveBackupPolicy({ derivedMode: "external-rebuild" }).derivedMode, "external-rebuild");
+  assert.throws(() => resolveBackupPolicy({ derivedMode: "unknown" }), BackupError);
+
+  let preparedCount = 0;
+  const fakeDb = {
+    prepare() {
+      preparedCount += 1;
+      throw new Error("rebuildDerivedTables must not run SQL in external-rebuild mode");
+    },
+    async batch() {
+      throw new Error("unexpected batch");
+    },
+  };
+  const externalPlan = [{ name: "docs_fts", columns: [], rowidAlias: null, derived: true, externalRebuild: true }];
+  await assert.rejects(
+    () => rebuildDerivedTables(fakeDb, externalPlan),
+    (err) => err instanceof BackupError && err.code === "unsupported-derived-table",
+  );
+  await assert.rejects(
+    () => rebuildDerivedTables(fakeDb, externalPlan, { derivedMode: "invalid" }),
+    (err) => err instanceof BackupError && err.code === "bad-config",
+  );
+  await rebuildDerivedTables(fakeDb, externalPlan, { derivedMode: "external-rebuild" });
+  assert.equal(preparedCount, 0);
 });

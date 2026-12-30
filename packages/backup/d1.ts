@@ -7,10 +7,12 @@ import {
   BackupError,
   DEFAULT_BACKUP_POLICY,
   SQL_IDENTIFIER_RE,
+  assertValidDerivedMode,
   linesText,
   rollUp,
   sha256Hex,
   tablePageKey,
+  type DerivedTableMode,
   type SequenceRecord,
   type TableRecord,
 } from "./layout.js";
@@ -64,6 +66,7 @@ export interface TablePlan {
   readonly foreignKeys?: readonly ForeignKeySpec[] | undefined;
   readonly derived: boolean;
   readonly derivedRebuild?: DerivedRebuildSpec | undefined;
+  readonly externalRebuild?: boolean | undefined;
 }
 
 export interface Schema {
@@ -73,6 +76,7 @@ export interface Schema {
 
 export interface D1Options {
   readonly derivedTables?: readonly string[] | undefined;
+  readonly derivedMode?: DerivedTableMode | undefined;
   readonly markerTable?: string | undefined;
   readonly pageSize?: number | undefined;
 }
@@ -308,6 +312,7 @@ function resolveRowidColumn(plan: TablePlan): string {
 /** Reads the database schema, excluding internal tables, FTS5 shadow tables, and the marker table. */
 export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {}): Promise<Schema> {
   const derivedTables = opts.derivedTables ?? DEFAULT_BACKUP_POLICY.derivedTables;
+  const derivedMode = assertValidDerivedMode(opts.derivedMode ?? DEFAULT_BACKUP_POLICY.derivedMode);
   const markerTable = assertValidMarkerTable(opts.markerTable ?? DEFAULT_BACKUP_POLICY.markerTable);
   const entries = (await ownEntries(db)).filter((entry) => entry.name !== markerTable);
   const plans = new Map<string, TablePlan>();
@@ -315,15 +320,26 @@ export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {})
   const rawFks = new Map<string, { id: number; table: string; from: string[]; to: (string | null)[] }[]>();
 
   for (const table of entries.filter((entry) => entry.type === "table")) {
-    if (/WITHOUT\s+ROWID/i.test(table.sql)) {
+    const virtual = isVirtual(table.sql);
+    const derived = derivedTables.includes(table.name);
+    if (/WITHOUT\s+ROWID/i.test(table.sql) && !(derived && derivedMode === "external-rebuild")) {
       throw new BackupError("without-rowid", "a table has no rowid, which the backup pages by");
     }
-    const virtual = isVirtual(table.sql);
-    if (virtual && !derivedTables.includes(table.name)) {
+    if (virtual && !derived) {
       throw new BackupError("unknown-virtual-table", "a virtual table has no backup rule (derivedTables)");
     }
-    const derived = derivedTables.includes(table.name);
     if (derived) {
+      if (derivedMode === "external-rebuild") {
+        plans.set(table.name, {
+          name: table.name,
+          columns: [],
+          rowidAlias: null,
+          rowidColumn: null,
+          derived,
+          externalRebuild: true,
+        });
+        continue;
+      }
       const derivedRebuild = parseExternalContentFts5(table.sql);
       if (derivedRebuild === null) {
         throw new BackupError(
@@ -384,7 +400,7 @@ export async function readSchema(db: BackupD1DatabaseLike, opts: D1Options = {})
 
   const plansByLower = new Map([...plans.values()].map((plan) => [plan.name.toLowerCase(), plan]));
   for (const plan of plans.values()) {
-    if (!plan.derived) continue;
+    if (!plan.derived || plan.externalRebuild) continue;
     const contentPlan = plan.derivedRebuild
       ? plansByLower.get(plan.derivedRebuild.contentTable.toLowerCase())
       : undefined;
@@ -509,12 +525,19 @@ export async function createRest(db: BackupD1DatabaseLike, entries: readonly Sch
 
 /**
  * Rebuilds and verifies supported derived tables (external-content FTS5).
- * Fails closed with `unsupported-derived-table` if a derived table lacks a supported rebuild rule.
+ * When `derivedMode` is `"external-rebuild"`, returns immediately so tables
+ * stay empty for an external indexer. Fails closed with `unsupported-derived-table`
+ * by default if a derived table lacks a supported rebuild rule.
  */
 export async function rebuildDerivedTables(
   db: BackupD1DatabaseLike,
   derivedPlans: readonly TablePlan[],
+  opts: Pick<D1Options, "derivedMode"> = {},
 ): Promise<void> {
+  const derivedMode = assertValidDerivedMode(opts.derivedMode ?? DEFAULT_BACKUP_POLICY.derivedMode);
+  if (derivedMode === "external-rebuild") {
+    return;
+  }
   for (const plan of derivedPlans) {
     if (plan.derivedRebuild?.kind !== "fts5") {
       throw new BackupError(

@@ -5,12 +5,16 @@ import { describe, expect, it } from "vitest";
 import {
   D1_FREE_TIER_LIMITS,
   KV_FREE_TIER_LIMITS,
+  MULTI_WORKER_ROOM_BUDGET_PRESET,
+  MULTI_WORKER_ROOM_ROLES,
   PLATFORM_SPEND_COUNTERS_MIGRATION_SQL,
   WORKERS_FREE_TIER_LIMITS,
   WORKFLOWS_FREE_TIER_LIMITS,
+  createMultiWorkerPreflightExceededResponse,
   createPlatformBudgetExceededResponse,
   evaluateD1Guard,
   evaluateKvDailyGuard,
+  evaluateMultiWorkerRoomPreflight,
   evaluateWorkersAccountGuard,
   evaluateWorkflowGuard,
   getKvD1DailyUsage,
@@ -18,6 +22,10 @@ import {
   reserveKvD1DailyOps,
   reserveWorkflowD1Steps,
 } from "../../packages/platform/index.ts";
+import {
+  MULTI_WORKER_ROOM_TELEMETRY_METERS,
+  getFreeTierBudgetSnapshot,
+} from "../../packages/telemetry/index.ts";
 
 interface TestBindings {
   DB: D1Database;
@@ -166,5 +174,51 @@ describe("platform free-tier guards in workerd (CFG-9)", () => {
       breachedMetric: "cron_triggers_per_account",
       retryAfterSeconds: 1_800,
     });
+  });
+
+  it("runs multi-worker room preflight and telemetry snapshot inside workerd (CFG-13)", async () => {
+    const { DB } = env as unknown as TestBindings;
+    await DB.exec(PLATFORM_SPEND_COUNTERS_MIGRATION_SQL);
+    await DB.prepare("DELETE FROM spend_counters").run();
+
+    expect(MULTI_WORKER_ROOM_BUDGET_PRESET.workerCount).toBe(3);
+    expect(MULTI_WORKER_ROOM_BUDGET_PRESET.maxCronTriggers).toBe(0);
+
+    const ok = evaluateMultiWorkerRoomPreflight({
+      workers: [
+        { role: "web", name: "room-web", projectedRequestsPerDay: 5_000 },
+        { role: "mcp", name: "room-mcp", projectedRequestsPerDay: 2_000 },
+        { role: "backup", name: "room-backup", triggers: { crons: [] }, projectedRequestsPerDay: 50 },
+      ],
+      requiredRoles: MULTI_WORKER_ROOM_ROLES,
+      d1: { databaseBytes: 1_000_000, databaseCount: 1, requestedDatabases: 1 },
+      r2: { storedBytes: 10_000_000, usedClassAOpsMonth: 100, usedClassBOpsMonth: 1_000 },
+      kv: { usedReads: 10, usedWrites: 2 },
+      durableObjects: { usedRequests: 100, accountStoredBytes: 500_000, classCount: 1 },
+      backupAlarm: { intervalMs: 86_400_000, estimatedDurationMsPerAlarm: 5_000 },
+      now: FIXED_NOW,
+    });
+    expect(ok.allowed).toBe(true);
+    expect(ok.zeroCronCompliant).toBe(true);
+
+    const denied = evaluateMultiWorkerRoomPreflight({
+      workers: [
+        { role: "web", name: "room-web", triggers: { crons: ["0 0 * * *"] } },
+        { role: "mcp", name: "room-mcp" },
+      ],
+      requiredRoles: MULTI_WORKER_ROOM_ROLES,
+      now: FIXED_NOW,
+    });
+    expect(denied.allowed).toBe(false);
+    const res = createMultiWorkerPreflightExceededResponse(denied);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    const snapshot = await getFreeTierBudgetSnapshot(DB, MULTI_WORKER_ROOM_TELEMETRY_METERS, {
+      now: FIXED_NOW,
+    });
+    expect(snapshot.overallSeverity).toBe("ok");
+    expect(snapshot.meters.length).toBe(MULTI_WORKER_ROOM_TELEMETRY_METERS.length);
   });
 });

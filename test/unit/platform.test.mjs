@@ -6,13 +6,17 @@ import { CLOUDFLARE_FREE_TIER_LIMITS } from "../../dist/packages/core/index.js";
 import {
   D1_FREE_TIER_LIMITS,
   KV_FREE_TIER_LIMITS,
+  MULTI_WORKER_ROOM_BUDGET_PRESET,
+  MULTI_WORKER_ROOM_ROLES,
   PLATFORM_SPEND_COUNTERS_MIGRATION_SQL,
   PLATFORM_SPEND_METERS,
   WORKERS_FREE_TIER_LIMITS,
   WORKFLOWS_FREE_TIER_LIMITS,
+  createMultiWorkerPreflightExceededResponse,
   createPlatformBudgetExceededResponse,
   evaluateD1Guard,
   evaluateKvDailyGuard,
+  evaluateMultiWorkerRoomPreflight,
   evaluateWorkersAccountGuard,
   evaluateWorkflowGuard,
   getKvD1DailyUsage,
@@ -772,6 +776,317 @@ test("reserveWorkflowD1Steps and getWorkflowD1StepsUsed enforce atomic daily ste
   );
   await assert.rejects(
     () => getWorkflowD1StepsUsed(db, { meter: "bad " }),
+    RangeError,
+  );
+});
+
+test("MULTI_WORKER_ROOM_BUDGET_PRESET is frozen and aligned with Free Tier safe caps (CFG-13)", () => {
+  assert.equal(Object.isFrozen(MULTI_WORKER_ROOM_ROLES), true);
+  assert.deepEqual(MULTI_WORKER_ROOM_ROLES, ["web", "mcp", "backup"]);
+  assert.equal(Object.isFrozen(MULTI_WORKER_ROOM_BUDGET_PRESET), true);
+  assert.equal(Object.isFrozen(MULTI_WORKER_ROOM_BUDGET_PRESET.backupAlarm), true);
+  assert.equal(MULTI_WORKER_ROOM_BUDGET_PRESET.workerCount, 3);
+  assert.equal(MULTI_WORKER_ROOM_BUDGET_PRESET.maxCronTriggers, 0);
+  assert.equal(
+    MULTI_WORKER_ROOM_BUDGET_PRESET.workersPerAccountCap,
+    CLOUDFLARE_FREE_TIER_LIMITS.workers.workersPerAccountSafeCap,
+  );
+  assert.equal(
+    MULTI_WORKER_ROOM_BUDGET_PRESET.d1SingleDatabaseBytesCap,
+    CLOUDFLARE_FREE_TIER_LIMITS.d1.maxDatabaseBytesSafeCap,
+  );
+  assert.equal(
+    MULTI_WORKER_ROOM_BUDGET_PRESET.r2StorageBytesCap,
+    CLOUDFLARE_FREE_TIER_LIMITS.r2.storageGbSafeCap * 1_000_000_000,
+  );
+  assert.equal(
+    MULTI_WORKER_ROOM_BUDGET_PRESET.r2ClassAOpsPerMonthCap,
+    CLOUDFLARE_FREE_TIER_LIMITS.r2.classAOpsPerMonthSafeCap,
+  );
+  assert.equal(MULTI_WORKER_ROOM_BUDGET_PRESET.r2ClassBOpsPerMonthCap, 9_000_000);
+  assert.equal(
+    MULTI_WORKER_ROOM_BUDGET_PRESET.kvWritesPerDayCap,
+    CLOUDFLARE_FREE_TIER_LIMITS.kv.writesPerDaySafeCap,
+  );
+  assert.equal(
+    MULTI_WORKER_ROOM_BUDGET_PRESET.doRequestsPerDayCap,
+    CLOUDFLARE_FREE_TIER_LIMITS.durableObjects.requestsPerDaySafeCap,
+  );
+});
+
+test("evaluateMultiWorkerRoomPreflight passes a valid web + mcp + DO-alarm backup deployment (CFG-13)", () => {
+  const result = evaluateMultiWorkerRoomPreflight({
+    workers: [
+      { role: "web", name: "room-web", staticAssetFiles: 500, projectedRequestsPerDay: 20_000 },
+      { role: "mcp", name: "room-mcp", projectedRequestsPerDay: 15_000 },
+      { role: "backup", name: "room-backup", triggers: { crons: [] }, projectedRequestsPerDay: 100 },
+    ],
+    existingWorkersCount: 10,
+    existingAccountCronTriggers: 0,
+    usedWorkersRequestsToday: 5_000,
+    requiredRoles: MULTI_WORKER_ROOM_ROLES,
+    d1: {
+      usedRowsRead: 100_000,
+      requestedRowsRead: 50_000,
+      usedRowsWritten: 1_000,
+      requestedRowsWritten: 500,
+      databaseBytes: 10_000_000,
+      accountStorageBytes: 50_000_000,
+      databaseCount: 3,
+      requestedDatabases: 1,
+    },
+    r2: {
+      storedBytes: 100_000_000,
+      requestedStorageBytes: 50_000_000,
+      usedClassAOpsMonth: 1_000,
+      requestedClassAOps: 500,
+      usedClassBOpsMonth: 10_000,
+      requestedClassBOps: 5_000,
+    },
+    kv: {
+      usedReads: 1_000,
+      requestedReads: 100,
+      usedWrites: 50,
+      requestedWrites: 10,
+    },
+    durableObjects: {
+      usedRequests: 1_000,
+      requestedRequests: 500,
+      usedGbSeconds: 10,
+      requestedGbSeconds: 5,
+      usedSqlRowsRead: 10_000,
+      requestedSqlRowsRead: 2_000,
+      usedSqlRowsWritten: 500,
+      requestedSqlRowsWritten: 100,
+      accountStoredBytes: 5_000_000,
+      requestedStorageBytes: 1_000_000,
+      classCount: 2,
+      requestedClasses: 1,
+    },
+    backupAlarm: {
+      intervalMs: 86_400_000,
+      activeObjects: 1,
+      estimatedDurationMsPerAlarm: 10_000,
+      estimatedSqlRowsReadPerAlarm: 5_000,
+      estimatedSqlRowsWrittenPerAlarm: 500,
+    },
+    now: FIXED_NOW,
+  });
+
+  assert.equal(result.allowed, true);
+  assert.equal(result.status, 200);
+  assert.equal(result.zeroCronCompliant, true);
+  assert.deepEqual(result.findings, []);
+  assert.deepEqual(result.breachedDomains, []);
+  assert.equal(result.retryAfterSeconds, 0);
+  assert.deepEqual(result.summary, {
+    workerCount: 3,
+    newWorkers: 3,
+    roomCronTriggers: 0,
+    maxStaticAssetFiles: 500,
+    projectedDailyRequests: 35_100,
+  });
+});
+
+test("evaluateMultiWorkerRoomPreflight detects topology, zero-cron, workers, d1, r2, kv, DO, and alarm breaches (CFG-13)", async () => {
+  // Zero-cron violation via triggers.crons and cronTriggers, duplicate name, missing role
+  const topo = evaluateMultiWorkerRoomPreflight({
+    workers: [
+      { role: "web", name: "App-Web", triggers: { crons: ["0 * * * *"] } },
+      { role: "mcp", name: "app-web", cronTriggers: 1 },
+    ],
+    requiredRoles: MULTI_WORKER_ROOM_ROLES,
+    now: FIXED_NOW,
+  });
+  assert.equal(topo.allowed, false);
+  assert.equal(topo.status, 429);
+  assert.equal(topo.zeroCronCompliant, false);
+  assert.ok(topo.findings.some((f) => f.metric === "duplicate_worker_name"));
+  assert.ok(topo.findings.some((f) => f.metric === "missing_required_role"));
+  assert.ok(topo.findings.some((f) => f.metric === "zero_cron_violation"));
+  assert.equal(topo.retryAfterSeconds, 3_600);
+
+  // requireZeroCrons: false allows crons within account cap, still enforces 4/5 cap
+  const cronOk = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "backup", triggers: { crons: ["0 0 * * *"] } }],
+    existingAccountCronTriggers: 3,
+    requireZeroCrons: false,
+    now: FIXED_NOW,
+  });
+  assert.equal(cronOk.allowed, true);
+  assert.equal(cronOk.zeroCronCompliant, false);
+
+  const cronOver = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "backup", triggers: { crons: ["0 0 * * *"] } }],
+    existingAccountCronTriggers: 4,
+    requireZeroCrons: false,
+    now: FIXED_NOW,
+  });
+  assert.equal(cronOver.allowed, false);
+  assert.ok(cronOver.findings.some((f) => f.domain === "workers" && f.metric === "cron_triggers_per_account"));
+
+  // Workers count (isNew: false excluded), static assets, and combined daily requests
+  const workersBreach = evaluateMultiWorkerRoomPreflight({
+    workers: [
+      { role: "web", isNew: false, staticAssetFiles: 18_001, projectedRequestsPerDay: 50_000 },
+      { role: "mcp", isNew: true, projectedRequestsPerDay: 40_001 },
+    ],
+    existingWorkersCount: 90,
+    now: FIXED_NOW,
+  });
+  assert.equal(workersBreach.allowed, false);
+  assert.equal(workersBreach.summary.newWorkers, 1);
+  assert.ok(workersBreach.findings.some((f) => f.metric === "workers_per_account"));
+  assert.ok(workersBreach.findings.some((f) => f.metric === "static_assets_per_version"));
+  assert.ok(workersBreach.findings.some((f) => f.metric === "requests_per_day"));
+
+  // R2 monthly breach sets Retry-After to next UTC month (2026-12-28T23:00Z -> 2027-01-01T00:00Z = 262,800s)
+  const r2Breach = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "web" }],
+    r2: {
+      storedBytes: 9_000_000_000,
+      requestedStorageBytes: 1,
+      usedClassAOpsMonth: 100_000,
+      requestedClassAOps: 1,
+      usedClassBOpsMonth: 9_000_000,
+      requestedClassBOps: 1,
+    },
+    now: FIXED_NOW,
+  });
+  assert.equal(r2Breach.allowed, false);
+  assert.deepEqual(r2Breach.checks.r2?.breachedMetrics, [
+    "storage_bytes",
+    "class_a_ops_per_month",
+    "class_b_ops_per_month",
+  ]);
+  assert.equal(r2Breach.retryAfterSeconds, 262_800);
+
+  // KV hot-key-only breach keeps 1s Retry-After
+  const kvHotKey = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "web" }],
+    kv: { sameKeyWritesInCurrentSecond: 1, requestedSameKeyWrites: 1 },
+    now: FIXED_NOW,
+  });
+  assert.equal(kvHotKey.allowed, false);
+  assert.equal(kvHotKey.retryAfterSeconds, 1);
+
+  // Combined DO traffic + backupAlarm breaches when each alone would fit
+  const combinedAlarm = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "backup" }],
+    durableObjects: {
+      usedRequests: 89_999,
+      requestedRequests: 0,
+      accountStoredBytes: 4_500_000_000,
+      requestedStorageBytes: 1,
+      classCount: 90,
+      requestedClasses: 1,
+    },
+    backupAlarm: {
+      intervalMs: 3_600_000,
+      activeObjects: 2,
+      estimatedDurationMsPerAlarm: 1_000,
+    },
+    now: FIXED_NOW,
+  });
+  assert.equal(combinedAlarm.allowed, false);
+  assert.equal(combinedAlarm.checks.durableObjectsDaily?.allowed, true);
+  assert.equal(combinedAlarm.checks.durableObjectsStorage?.allowed, false);
+  assert.equal(combinedAlarm.checks.backupAlarm?.allowed, false);
+  assert.ok(combinedAlarm.findings.some((f) => f.domain === "backup_alarm" && f.metric === "requests"));
+  assert.ok(combinedAlarm.findings.some((f) => f.domain === "durable_objects" && f.metric === "storage_bytes"));
+  assert.ok(combinedAlarm.findings.some((f) => f.domain === "durable_objects" && f.metric === "classes"));
+
+  // Alarm interval and wall-time limits
+  const badAlarm = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "backup" }],
+    backupAlarm: {
+      intervalMs: 1_000,
+      estimatedDurationMsPerAlarm: 900_001,
+    },
+    now: FIXED_NOW,
+  });
+  assert.equal(badAlarm.allowed, false);
+  assert.ok(badAlarm.findings.some((f) => f.domain === "backup_alarm" && f.metric === "alarm_interval"));
+  assert.ok(badAlarm.findings.some((f) => f.domain === "backup_alarm" && f.metric === "alarm_wall_time"));
+
+  // Hardened HTTP 429 response helper
+  const resp = createMultiWorkerPreflightExceededResponse(badAlarm);
+  assert.equal(resp.status, 429);
+  assert.equal(resp.headers.get("Cache-Control"), "no-store");
+  assert.equal(resp.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(resp.headers.get("Retry-After"), "3600");
+  const json = await resp.json();
+  assert.equal(json.error, "free_tier_cap_exceeded");
+  assert.equal(json.resource, "multi_worker_backup_alarm");
+});
+
+test("evaluateMultiWorkerRoomPreflight fails closed on malformed inputs and caps above Free Tier limits (CFG-13)", () => {
+  assert.throws(() => evaluateMultiWorkerRoomPreflight({ workers: [] }), RangeError);
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "web", triggers: { crons: ["0 0 * * *"] }, cronTriggers: 0 }],
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () => evaluateMultiWorkerRoomPreflight({ workers: [{ role: " " }] }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "web" }],
+        r2: { caps: { storageBytes: 10_000_000_001 } },
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "web" }],
+        r2: { caps: { classAOpsPerMonth: 1_000_001 } },
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "web" }],
+        r2: { caps: { classBOpsPerMonth: 10_000_001 } },
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "backup" }],
+        durableObjects: { caps: { requestsPerDay: 100_001 } },
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "backup" }],
+        durableObjects: { caps: { gbSecondsPerDay: 13_001 } },
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "backup" }],
+        durableObjects: { caps: { storageBytes: 5_000_000_001 } },
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      evaluateMultiWorkerRoomPreflight({
+        workers: [{ role: "backup" }],
+        durableObjects: { caps: { classes: 101 } },
+      }),
     RangeError,
   );
 });

@@ -242,6 +242,7 @@ export async function runBackup(
   const schemaStep = await step.do("copy the database schema", async () => {
     const read = await readSchema(env.db, {
       derivedTables: policy.derivedTables,
+      derivedMode: policy.derivedMode,
       markerTable: policy.markerTable,
       pageSize: policy.pageSize,
     });
@@ -303,6 +304,7 @@ export async function runBackup(
       tables,
       {
         derivedTables: policy.derivedTables,
+        derivedMode: policy.derivedMode,
         markerTable: policy.markerTable,
         pageSize: policy.pageSize,
       },
@@ -582,9 +584,9 @@ async function restoreDatabase(
     return true;
   });
 
-  if (derived.length > 0) {
+  if (derived.length > 0 && policy.derivedMode !== "external-rebuild") {
     await step.do("rebuild and verify derived tables", async () => {
-      await rebuildDerivedTables(db, derived);
+      await rebuildDerivedTables(db, derived, { derivedMode: policy.derivedMode });
       return true;
     });
   }
