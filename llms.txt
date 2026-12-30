@@ -31,13 +31,13 @@
 - `./link` -> `dist/packages/link/index.js` / `dist/packages/link/index.d.ts` (standalone transport-only hibernating Durable Object WebSocket `/link` relay decoupled from auth via injected hooks, with `512` KB body cap, bounded queues, per-IP flood caps, `ping`/`pong` auto-response, and `CFG-7` budget integration)
 - `./platform` -> `dist/packages/platform/index.js` / `dist/packages/platform/index.d.ts` (fail-closed Workers KV, D1 row/size/query/param, Workflows step/state/concurrency/subrequest, Workers Cron Trigger/account guards with atomic D1 `spend_counters` reservations, and multi-worker room (`web` + `mcp` + DO-alarm `backup`) budget preset and preflight helper)
 - `./telemetry` -> `dist/packages/telemetry/index.js` / `dist/packages/telemetry/index.d.ts` (zero-PII unified `spend_counters` budget snapshot across daily/monthly meters including `MULTI_WORKER_ROOM_TELEMETRY_METERS`, single-statement atomic Worker fetch middleware with `RateLimit-*` / `X-Free-Tier-Headroom` / `Retry-After` headers and non-blocking `waitUntil` alerts, and authenticated `GET`/`HEAD` operator budget health handler)
-- `./edge` -> `dist/packages/edge/index.js` / `dist/packages/edge/index.d.ts` (hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay)
+- `./edge` -> `dist/packages/edge/index.js` / `dist/packages/edge/index.d.ts` (hardened Streamable HTTP `/mcp` with `isKnownMcpProbe()`, `classifyMcpClient()`, and zero-PII `onTelemetry` hook (`#70`), SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay)
 
 ## Roadmap (Board #57)
 
 - Current version: `1.0.0` (all 11 subpath exports covered by strict SemVer `2.0.0`, `tools/check-pack.mjs` barrel parity and encapsulation checks, and `docs/adoption.md` SQL migrations matrix).
-- Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`), `CFG-6` (`#57`), `CFG-7` (`#51`, `#56`), `CFG-8` (`#58`), `CFG-9` (`#59`, `#61`), `CFG-10` (`#63`), `CFG-11` (`#49`, `#65`, `v1.0.0` on npmjs.org with OIDC provenance + GitHub Release), `CFG-12` (`#52`, `#60`)
-- In progress: `CFG-13` (multi-worker room preset & preflight helper) and `#69` (`external-rebuild` backup mode) toward `v1.1.0`
+- Done: `CFG-1` (`#1`, `#38`, `#46`, `#2`), `CFG-2` (`#4`, `#34`, `#39`, `#43`), `CFG-3` (`#5`, `#35`, `#40`, `#44`), `CFG-4` (`#6`, `#36`, `#41`, `#45`), `CFG-5` (`#22`), `CFG-6` (`#57`), `CFG-7` (`#51`, `#56`), `CFG-8` (`#58`), `CFG-9` (`#59`, `#61`), `CFG-10` (`#63`), `CFG-11` (`#49`, `#65`, `v1.0.0` on npmjs.org with OIDC provenance + GitHub Release), `CFG-12` (`#52`, `#60`), `CFG-13` (`#71`, `#69`), plus MCP telemetry hook (`#70`)
+- In progress: none (all 13 Board #57 roadmap cards `CFG-1` through `CFG-13` are Done; ready for `v1.1.0` release)
 
 ## Documentation
 
