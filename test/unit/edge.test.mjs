@@ -479,6 +479,7 @@ test("onTelemetry captures MCP calls, tool_error, probe classification, and swal
   assert.equal(events[0].clientName, "cursor");
   assert.equal(events[0].isProbe, false);
   assert.equal(events[0].ok, true);
+  assert.equal(events[0].protocolVersion, "2025-11-25");
   assert.equal(events[1].toolName, "ok_tool");
   assert.equal(events[1].isProbe, true);
   assert.equal(events[1].ok, true);
@@ -486,4 +487,52 @@ test("onTelemetry captures MCP calls, tool_error, probe classification, and swal
   assert.equal(events[2].ok, false);
   assert.equal(events[2].errorType, "tool_error");
   assert.equal(events[2].httpStatus, 200);
+
+  // Unknown tool, invalid protocolVersion, resources/read query stripping, sync throw, and top-level waitUntil.
+  const syncEvents = [];
+  const topWaitUntil = [];
+  const strictHandler = createMcpWorkerHandler({
+    server: { name: "strict-telemetry", version: "1.0.0" },
+    publicDiscovery: true,
+    onTelemetry: (event) => {
+      syncEvents.push(event);
+      throw new Error("sync boom");
+    },
+    resources: [{ uri: "app://overview", mimeType: "text/plain", text: "ok" }],
+    readResource: (uri) => (uri.startsWith("app://items/") ? { uri, mimeType: "text/plain", text: "item" } : null),
+  });
+
+  const unknownRes = await strictHandler(
+    new Request("https://example.org/mcp", {
+      method: "POST",
+      headers: { ...headers, "mcp-protocol-version": "alice@example.com secret" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "secret@example.com" } }),
+    }),
+    { waitUntil: (p) => topWaitUntil.push(p) },
+  );
+  assert.equal(unknownRes.status, 200);
+
+  const resourceRes = await strictHandler(
+    new Request("https://example.org/mcp", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "resources/read",
+        params: { uri: "app://items/123?token=secret#frag" },
+      }),
+    }),
+    { waitUntil: (p) => topWaitUntil.push(p) },
+  );
+  assert.equal(resourceRes.status, 200);
+
+  await Promise.all(topWaitUntil);
+  assert.equal(syncEvents.length, 2);
+  assert.equal(syncEvents[0].toolName, "unknown");
+  assert.equal(syncEvents[0].protocolVersion, undefined);
+  assert.equal(syncEvents[0].ok, false);
+  assert.equal(syncEvents[0].errorType, "-32602");
+  assert.equal(syncEvents[1].toolName, "app://items/123");
+  assert.ok(!JSON.stringify(syncEvents[1]).includes("secret"));
 });

@@ -155,6 +155,8 @@ const KNOWN_MCP_PROBES: readonly string[] = Object.freeze([
   "aive-mcp-endpointprobe",
 ]);
 
+const PROTOCOL_VERSION_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 function sanitizeClientSlug(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const cleaned = raw
@@ -162,13 +164,36 @@ function sanitizeClientSlug(raw: unknown): string | undefined {
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
+    .slice(0, 40)
+    .replace(/-+$/g, "");
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function sanitizeProtocolVersion(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (DUAL_SPEC_PROTOCOL_VERSIONS.includes(trimmed) || PROTOCOL_VERSION_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function sanitizeResourceUri(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const withoutQuery = raw.split("?")[0]?.split("#")[0] ?? "";
+  const cleaned = withoutQuery
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9:/._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
 /** True when a User-Agent or initialize clientInfo.name matches a known MCP directory/liveness probe. */
 export function isKnownMcpProbe(userAgent: string, clientName?: string | null): boolean {
-  const ua = userAgent.toLowerCase();
+  const ua = (userAgent ?? "").toLowerCase();
   const cn = (clientName ?? "").toLowerCase();
   for (const probe of KNOWN_MCP_PROBES) {
     if (ua.includes(probe) || (cn && cn.includes(probe))) return true;
@@ -816,14 +841,23 @@ export function createMcpWorkerHandler(
         const principal = isPlainObject(authResult?.principal) ? authResult.principal : null;
         const aiClientId = principal && typeof principal.aiClientId === "string" ? principal.aiClientId : null;
         const protocolVersion =
-          typeof params.protocolVersion === "string"
-            ? params.protocolVersion
-            : (request.headers.get("mcp-protocol-version") ?? undefined);
+          sanitizeProtocolVersion(out.headers?.["mcp-protocol-version"]) ??
+          sanitizeProtocolVersion(params.protocolVersion) ??
+          sanitizeProtocolVersion(request.headers.get("mcp-protocol-version"));
         let toolName: string | undefined;
-        if (rpcMethod === "tools/call" || rpcMethod === "prompts/get") {
-          toolName = typeof params.name === "string" && params.name ? params.name : undefined;
+        if (rpcMethod === "tools/call") {
+          const name = typeof params.name === "string" ? params.name : "";
+          toolName = toolMap.has(name) ? name : "unknown";
+        } else if (rpcMethod === "prompts/get") {
+          const name = typeof params.name === "string" ? params.name : "";
+          toolName = promptMap.has(name) ? name : "unknown";
         } else if (rpcMethod === "resources/read") {
-          toolName = typeof params.uri === "string" && params.uri ? params.uri : undefined;
+          const uri = typeof params.uri === "string" ? params.uri : "";
+          toolName = resourceMap.has(uri)
+            ? sanitizeResourceUri(uri)
+            : typeof config.readResource === "function"
+              ? sanitizeResourceUri(uri)
+              : "unknown";
         }
 
         let ok = out.status < 400;
