@@ -1009,6 +1009,24 @@ test("evaluateMultiWorkerRoomPreflight detects topology, zero-cron, workers, d1,
   assert.ok(badAlarm.findings.some((f) => f.domain === "backup_alarm" && f.metric === "alarm_interval"));
   assert.ok(badAlarm.findings.some((f) => f.domain === "backup_alarm" && f.metric === "alarm_wall_time"));
 
+  // Per-term GB-seconds ceiling matches evaluateDurableObjectDailyGuard before adding backupAlarm
+  const gbCeil = evaluateMultiWorkerRoomPreflight({
+    workers: [{ role: "backup" }],
+    durableObjects: {
+      usedGbSeconds: 0.0004,
+      requestedGbSeconds: 0.0004,
+      caps: { gbSecondsPerDay: 0.001 },
+    },
+    backupAlarm: {
+      intervalMs: 86_400_000,
+      estimatedDurationMsPerAlarm: 0,
+    },
+    now: FIXED_NOW,
+  });
+  assert.equal(gbCeil.checks.durableObjectsDaily?.allowed, false);
+  assert.equal(gbCeil.checks.backupAlarm?.allowed, false);
+  assert.ok(gbCeil.findings.some((f) => f.domain === "backup_alarm" && f.metric === "gb_seconds"));
+
   // Hardened HTTP 429 response helper
   const resp = createMultiWorkerPreflightExceededResponse(badAlarm);
   assert.equal(resp.status, 429);

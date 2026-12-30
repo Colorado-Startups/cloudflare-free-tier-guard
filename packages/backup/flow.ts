@@ -510,6 +510,15 @@ async function restoreDatabase(
 ): Promise<NonNullable<RestoreOutput["d1"]>> {
   const tables = await step.do("restore the database schema", async () => {
     const schema = await schemaOf(env, summary.run);
+    if (
+      policy.derivedMode !== "external-rebuild" &&
+      schema.tables.some((plan) => plan.derived && plan.derivedRebuild?.kind !== "fts5")
+    ) {
+      throw new BackupError(
+        "unsupported-derived-table",
+        "a derived table has no supported rebuild rule",
+      );
+    }
     await createTables(db, schema.entries);
     return schema.tables;
   });

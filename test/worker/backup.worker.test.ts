@@ -548,7 +548,7 @@ describe("D1 + R2 backup Workflow in workerd", () => {
     expect(drill.d1?.derived).toBe(3);
     expect(scratchCounts).toEqual({ docs: 1, fts: 0, state: 0, cursor: 0 });
 
-    // Default derivedMode refuses to drill or restore an external-rebuild snapshot.
+    // Default derivedMode refuses to drill or restore an external-rebuild snapshot before touching target DB.
     await expect(
       runDrill(b, directStep, backed.run, tools, { sources: ["files"], derivedTables }),
     ).rejects.toThrow("unsupported-derived-table");
@@ -556,9 +556,9 @@ describe("D1 + R2 backup Workflow in workerd", () => {
     await expect(
       runRestore(b, directStep, backed.run, ["d1"], tools, { sources: ["files"], derivedTables }),
     ).rejects.toThrow("unsupported-derived-table");
+    expect(await userTables(b.db)).toEqual([]);
 
-    // Empty-target restore in external-rebuild mode succeeds and leaves derived tables ready for indexing.
-    await dropAll(b.db);
+    // Empty-target restore retry in external-rebuild mode succeeds without dropping anything.
     const restored = await runRestore(b, directStep, backed.run, ["d1"], tools, extOpts);
     expect(restored.ok).toBe(true);
     expect(restored.d1?.restoredHash).toBe(backed.d1.hash);

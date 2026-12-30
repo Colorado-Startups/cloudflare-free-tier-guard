@@ -703,12 +703,19 @@ export function evaluateMultiWorkerRoomPreflight(
       requestedRequests,
       "durableObjects.usedRequests + durableObjects.requestedRequests",
     );
-    baselineDoGbSeconds = usedGbSeconds + requestedGbSeconds;
-    if (!Number.isFinite(baselineDoGbSeconds)) {
+    const usedGbMilli = Math.ceil(usedGbSeconds * 1_000);
+    const requestedGbMilli = Math.ceil(requestedGbSeconds * 1_000);
+    if (!Number.isSafeInteger(usedGbMilli) || !Number.isSafeInteger(requestedGbMilli)) {
       throw new RangeError(
-        "durableObjects.usedGbSeconds + durableObjects.requestedGbSeconds exceeds finite range",
+        "durableObjects.usedGbSeconds + durableObjects.requestedGbSeconds exceeds Number.MAX_SAFE_INTEGER",
       );
     }
+    baselineDoGbSeconds =
+      assertSafeSum(
+        usedGbMilli,
+        requestedGbMilli,
+        "durableObjects.usedGbSeconds + durableObjects.requestedGbSeconds",
+      ) / 1_000;
     baselineDoRowsRead = assertSafeSum(
       usedSqlRowsRead,
       requestedSqlRowsRead,
