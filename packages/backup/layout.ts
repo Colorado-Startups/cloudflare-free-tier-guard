@@ -20,6 +20,9 @@ const ETAG_RE = /^[0-9A-Za-z-]{1,64}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const encoder = new TextEncoder();
 
+export const DERIVED_TABLE_MODES = ["fts5-rebuild", "external-rebuild"] as const;
+export type DerivedTableMode = (typeof DERIVED_TABLE_MODES)[number];
+
 export interface BackupPolicy {
   readonly storageCapBytes: number;
   readonly maxWritesPerRun: number;
@@ -29,6 +32,7 @@ export interface BackupPolicy {
   readonly markerTable: string;
   readonly shaMetaKey: string;
   readonly derivedTables: readonly string[];
+  readonly derivedMode: DerivedTableMode;
 }
 
 export const DEFAULT_BACKUP_POLICY: BackupPolicy = Object.freeze({
@@ -40,6 +44,7 @@ export const DEFAULT_BACKUP_POLICY: BackupPolicy = Object.freeze({
   markerTable: "backup_drill_scratch",
   shaMetaKey: "backup-sha256",
   derivedTables: Object.freeze([]),
+  derivedMode: "fts5-rebuild",
 });
 
 export const BACKUP_ERROR_CODES = [
@@ -114,6 +119,13 @@ export function validateSources(sources: readonly string[]): readonly string[] {
   return Object.freeze(out);
 }
 
+export function assertValidDerivedMode(mode: unknown): DerivedTableMode {
+  if (mode !== "fts5-rebuild" && mode !== "external-rebuild") {
+    throw new BackupError("bad-config", "derivedMode must be 'fts5-rebuild' or 'external-rebuild'");
+  }
+  return mode;
+}
+
 export function resolveBackupPolicy(overrides: Partial<BackupPolicy> = {}): BackupPolicy {
   const markerTable = overrides.markerTable ?? DEFAULT_BACKUP_POLICY.markerTable;
   if (typeof markerTable !== "string" || !SQL_IDENTIFIER_RE.test(markerTable)) {
@@ -127,6 +139,7 @@ export function resolveBackupPolicy(overrides: Partial<BackupPolicy> = {}): Back
   if (!Array.isArray(derivedRaw) || derivedRaw.some((t) => typeof t !== "string" || !SQL_IDENTIFIER_RE.test(t))) {
     throw new BackupError("bad-config", "derivedTables must contain valid SQL identifiers");
   }
+  const derivedMode = assertValidDerivedMode(overrides.derivedMode ?? DEFAULT_BACKUP_POLICY.derivedMode);
   return Object.freeze({
     storageCapBytes: assertPositiveSafeInteger(
       overrides.storageCapBytes ?? DEFAULT_BACKUP_POLICY.storageCapBytes,
@@ -142,6 +155,7 @@ export function resolveBackupPolicy(overrides: Partial<BackupPolicy> = {}): Back
     markerTable,
     shaMetaKey,
     derivedTables: Object.freeze([...new Set(derivedRaw)]),
+    derivedMode,
   });
 }
 

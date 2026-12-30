@@ -242,6 +242,7 @@ export async function runBackup(
   const schemaStep = await step.do("copy the database schema", async () => {
     const read = await readSchema(env.db, {
       derivedTables: policy.derivedTables,
+      derivedMode: policy.derivedMode,
       markerTable: policy.markerTable,
       pageSize: policy.pageSize,
     });
@@ -303,6 +304,7 @@ export async function runBackup(
       tables,
       {
         derivedTables: policy.derivedTables,
+        derivedMode: policy.derivedMode,
         markerTable: policy.markerTable,
         pageSize: policy.pageSize,
       },
@@ -508,6 +510,15 @@ async function restoreDatabase(
 ): Promise<NonNullable<RestoreOutput["d1"]>> {
   const tables = await step.do("restore the database schema", async () => {
     const schema = await schemaOf(env, summary.run);
+    if (
+      policy.derivedMode !== "external-rebuild" &&
+      schema.tables.some((plan) => plan.derived && plan.derivedRebuild?.kind !== "fts5")
+    ) {
+      throw new BackupError(
+        "unsupported-derived-table",
+        "a derived table has no supported rebuild rule",
+      );
+    }
     await createTables(db, schema.entries);
     return schema.tables;
   });
@@ -582,9 +593,9 @@ async function restoreDatabase(
     return true;
   });
 
-  if (derived.length > 0) {
+  if (derived.length > 0 && policy.derivedMode !== "external-rebuild") {
     await step.do("rebuild and verify derived tables", async () => {
-      await rebuildDerivedTables(db, derived);
+      await rebuildDerivedTables(db, derived, { derivedMode: policy.derivedMode });
       return true;
     });
   }

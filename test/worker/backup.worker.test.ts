@@ -468,4 +468,135 @@ describe("D1 + R2 backup Workflow in workerd", () => {
     const nextEmptied = await b.db.prepare("SELECT id, label FROM emptied ORDER BY id").all();
     expect(nextEmptied.results).toEqual([{ id: 26, label: "after-empty" }]);
   });
+
+  it("supports opt-in external-rebuild mode for internal-content FTS5 and companion tracking tables (#69)", async () => {
+    const b = getEnv();
+    await b.db.prepare("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL)").run();
+    await b.db
+      .prepare("CREATE VIRTUAL TABLE docs_fts USING fts5(doc_id UNINDEXED, title, body)")
+      .run();
+    await b.db
+      .prepare(
+        "CREATE TABLE fts_index_state (doc_id INTEGER PRIMARY KEY REFERENCES docs(id), indexed_at TEXT NOT NULL)",
+      )
+      .run();
+    await b.db.prepare("CREATE INDEX idx_fts_state_at ON fts_index_state(indexed_at)").run();
+    await b.db
+      .prepare("CREATE TABLE fts_cursor (scope TEXT PRIMARY KEY, cursor TEXT) WITHOUT ROWID")
+      .run();
+    await b.db
+      .prepare("INSERT INTO docs (id, title, body) VALUES (1, 'Boulder Guide', 'Colorado startup handbook')")
+      .run();
+    await b.db
+      .prepare("INSERT INTO docs_fts (doc_id, title, body) VALUES (1, 'Boulder Guide', 'Colorado startup handbook')")
+      .run();
+    await b.db
+      .prepare("INSERT INTO fts_index_state (doc_id, indexed_at) VALUES (1, '2026-12-01T00:00:00Z')")
+      .run();
+    await b.db
+      .prepare("INSERT INTO fts_cursor (scope, cursor) VALUES ('docs', '1')")
+      .run();
+
+    const tools = { hash: digestBody, now: () => Date.parse("2026-12-01T00:00:00.000Z") };
+    const derivedTables = ["docs_fts", "fts_index_state", "fts_cursor"];
+
+    // Default mode stays fail-closed for internal-content FTS5 and companion tables.
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-ext0", tools, {
+        sources: ["files"],
+        derivedTables,
+      }),
+    ).rejects.toThrow("unsupported-derived-table");
+
+    // Opt-in external-rebuild backs up only non-derived tables and succeeds.
+    const extOpts = {
+      sources: ["files"],
+      derivedTables,
+      derivedMode: "external-rebuild" as const,
+    };
+    const backed = await runBackup(b, directStep, "20261201T000000Z-ext1", tools, extOpts);
+    expect(backed.ok).toBe(true);
+    expect(backed.d1.tables).toBe(1);
+    expect(backed.d1.derived).toBe(3);
+    expect(backed.d1.rows).toBe(1);
+
+    // Drill creates derived tables empty in scratchDb without invoking FTS5 rebuild.
+    let scratchCounts = { fts: -1, state: -1, cursor: -1, docs: -1 };
+    const inspectDrillStep: BackupStep = {
+      async do<T>(name: string, fn: () => Promise<T>): Promise<T> {
+        if (name === "empty the scratch copies") {
+          const docs = await b.scratchDb.prepare("SELECT COUNT(*) AS n FROM docs").all<{ n: number }>();
+          const fts = await b.scratchDb.prepare("SELECT COUNT(*) AS n FROM docs_fts").all<{ n: number }>();
+          const state = await b.scratchDb
+            .prepare("SELECT COUNT(*) AS n FROM fts_index_state")
+            .all<{ n: number }>();
+          const cursor = await b.scratchDb.prepare("SELECT COUNT(*) AS n FROM fts_cursor").all<{ n: number }>();
+          scratchCounts = {
+            docs: docs.results?.[0]?.n ?? -1,
+            fts: fts.results?.[0]?.n ?? -1,
+            state: state.results?.[0]?.n ?? -1,
+            cursor: cursor.results?.[0]?.n ?? -1,
+          };
+        }
+        return fn();
+      },
+    };
+    const drill = await runDrill(b, inspectDrillStep, backed.run, tools, extOpts);
+    expect(drill.ok).toBe(true);
+    expect(drill.cleanedUp).toBe(true);
+    expect(drill.d1?.mismatched).toEqual([]);
+    expect(drill.d1?.derived).toBe(3);
+    expect(scratchCounts).toEqual({ docs: 1, fts: 0, state: 0, cursor: 0 });
+
+    // Default derivedMode refuses to drill or restore an external-rebuild snapshot before touching target DB.
+    await expect(
+      runDrill(b, directStep, backed.run, tools, { sources: ["files"], derivedTables }),
+    ).rejects.toThrow("unsupported-derived-table");
+    await dropAll(b.db);
+    await expect(
+      runRestore(b, directStep, backed.run, ["d1"], tools, { sources: ["files"], derivedTables }),
+    ).rejects.toThrow("unsupported-derived-table");
+    expect(await userTables(b.db)).toEqual([]);
+
+    // Empty-target restore retry in external-rebuild mode succeeds without dropping anything.
+    const restored = await runRestore(b, directStep, backed.run, ["d1"], tools, extOpts);
+    expect(restored.ok).toBe(true);
+    expect(restored.d1?.restoredHash).toBe(backed.d1.hash);
+    expect(restored.d1?.derived).toBe(3);
+
+    expect((await b.db.prepare("SELECT COUNT(*) AS n FROM docs_fts").all<{ n: number }>()).results?.[0]?.n).toBe(0);
+    expect(
+      (await b.db.prepare("SELECT COUNT(*) AS n FROM fts_index_state").all<{ n: number }>()).results?.[0]?.n,
+    ).toBe(0);
+    expect((await b.db.prepare("SELECT COUNT(*) AS n FROM fts_cursor").all<{ n: number }>()).results?.[0]?.n).toBe(0);
+
+    // External indexer can populate internal-content FTS5 + companion state and query with MATCH.
+    await b.db
+      .prepare("INSERT INTO docs_fts (doc_id, title, body) VALUES (1, 'Boulder Guide', 'Colorado startup handbook')")
+      .run();
+    await b.db
+      .prepare("INSERT INTO fts_index_state (doc_id, indexed_at) VALUES (1, '2026-12-02T00:00:00Z')")
+      .run();
+    const matched = await b.db
+      .prepare("SELECT doc_id FROM docs_fts WHERE docs_fts MATCH 'handbook'")
+      .all<{ doc_id: number }>();
+    expect(matched.results).toEqual([{ doc_id: 1 }]);
+
+    // Unlisted virtual tables still fail closed even when derivedMode is external-rebuild.
+    await dropAll(b.db);
+    await b.db.prepare("CREATE VIRTUAL TABLE unlisted_fts USING fts5(body)").run();
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-ext2", tools, extOpts),
+    ).rejects.toThrow("unknown-virtual-table");
+
+    // Default mode still rejects WITHOUT ROWID companion tables even when listed in derivedTables.
+    await dropAll(b.db);
+    await b.db.prepare("CREATE TABLE fts_cursor (scope TEXT PRIMARY KEY, cursor TEXT) WITHOUT ROWID").run();
+    await expect(
+      runBackup(b, directStep, "20261201T000000Z-ext3", tools, {
+        sources: ["files"],
+        derivedTables: ["fts_cursor"],
+      }),
+    ).rejects.toThrow("without-rowid");
+  });
 });

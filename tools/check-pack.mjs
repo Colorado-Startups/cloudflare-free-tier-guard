@@ -346,6 +346,8 @@ import {
 } from "@colorado-startups/cloudflare-free-tier-guard/resend";
 import {
   DEFAULT_BACKUP_POLICY,
+  DERIVED_TABLE_MODES,
+  assertValidDerivedMode,
   backupConfigProblems,
   createBackupWorkflowStepAdapter,
   pruneRuns,
@@ -396,13 +398,17 @@ import {
 import {
   D1_FREE_TIER_LIMITS,
   KV_FREE_TIER_LIMITS,
+  MULTI_WORKER_ROOM_BUDGET_PRESET,
+  MULTI_WORKER_ROOM_ROLES,
   PLATFORM_SPEND_COUNTERS_MIGRATION_SQL,
   PLATFORM_SPEND_METERS,
   WORKERS_FREE_TIER_LIMITS,
   WORKFLOWS_FREE_TIER_LIMITS,
+  createMultiWorkerPreflightExceededResponse,
   createPlatformBudgetExceededResponse,
   evaluateD1Guard,
   evaluateKvDailyGuard,
+  evaluateMultiWorkerRoomPreflight,
   evaluateWorkersAccountGuard,
   evaluateWorkflowGuard,
   getKvD1DailyUsage,
@@ -412,6 +418,7 @@ import {
 } from "@colorado-startups/cloudflare-free-tier-guard/platform";
 import {
   DEFAULT_FREE_TIER_METERS,
+  MULTI_WORKER_ROOM_TELEMETRY_METERS,
   TELEMETRY_METER_PRESETS,
   TELEMETRY_SPEND_COUNTERS_MIGRATION_SQL,
   classifyBudgetSeverity,
@@ -474,6 +481,8 @@ assert.equal(typeof RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL, "string");
 assert.equal(typeof RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL, "string");
 
 assert.equal(typeof DEFAULT_BACKUP_POLICY, "object");
+assert.deepEqual(DERIVED_TABLE_MODES, ["fts5-rebuild", "external-rebuild"]);
+assert.equal(assertValidDerivedMode("external-rebuild"), "external-rebuild");
 assert.equal(typeof runBackup, "function");
 assert.equal(typeof runDrill, "function");
 assert.equal(typeof runRestore, "function");
@@ -552,8 +561,13 @@ assert.equal(typeof reserveKvD1DailyOps, "function");
 assert.equal(typeof getKvD1DailyUsage, "function");
 assert.equal(typeof reserveWorkflowD1Steps, "function");
 assert.equal(typeof getWorkflowD1StepsUsed, "function");
+assert.deepEqual(MULTI_WORKER_ROOM_ROLES, ["web", "mcp", "backup"]);
+assert.equal(MULTI_WORKER_ROOM_BUDGET_PRESET.workerCount, 3);
+assert.equal(evaluateMultiWorkerRoomPreflight({ workers: [{ role: "web" }] }).allowed, true);
+assert.equal(typeof createMultiWorkerPreflightExceededResponse, "function");
 
 assert.equal(Array.isArray(DEFAULT_FREE_TIER_METERS), true);
+assert.equal(Array.isArray(MULTI_WORKER_ROOM_TELEMETRY_METERS), true);
 assert.equal(TELEMETRY_METER_PRESETS.workersAiNeurons.cap, 9_000);
 assert.equal(typeof TELEMETRY_SPEND_COUNTERS_MIGRATION_SQL, "string");
 assert.equal(classifyBudgetSeverity(80, 100), "warn");
@@ -685,11 +699,14 @@ import {
 } from "@colorado-startups/cloudflare-free-tier-guard/resend";
 import {
   DEFAULT_BACKUP_POLICY,
+  DERIVED_TABLE_MODES,
+  assertValidDerivedMode,
   runBackup,
   runDrill,
   runRestore,
   verifyBackupConsistency,
   type BackupPolicy,
+  type DerivedTableMode,
 } from "@colorado-startups/cloudflare-free-tier-guard/backup";
 import {
   canScheduleAlarm,
@@ -721,9 +738,13 @@ import {
   type HibernatingLinkRelayOptions,
 } from "@colorado-startups/cloudflare-free-tier-guard/link";
 import {
+  MULTI_WORKER_ROOM_BUDGET_PRESET,
+  MULTI_WORKER_ROOM_ROLES,
+  createMultiWorkerPreflightExceededResponse,
   createPlatformBudgetExceededResponse,
   evaluateD1Guard,
   evaluateKvDailyGuard,
+  evaluateMultiWorkerRoomPreflight,
   evaluateWorkersAccountGuard,
   evaluateWorkflowGuard,
   getKvD1DailyUsage,
@@ -732,11 +753,14 @@ import {
   reserveWorkflowD1Steps,
   type D1GuardResult,
   type KvDailyGuardResult,
+  type MultiWorkerPreflightInput,
+  type MultiWorkerRoomPreflightResult,
   type WorkersAccountGuardResult,
   type WorkflowGuardResult,
 } from "@colorado-startups/cloudflare-free-tier-guard/platform";
 import {
   DEFAULT_FREE_TIER_METERS,
+  MULTI_WORKER_ROOM_TELEMETRY_METERS,
   createBudgetHealthHandler,
   createFreeTierGuardMiddleware,
   createResendContactsMeterSpec,
@@ -806,6 +830,9 @@ export type CheckTypes = {
   resendObservedAlterSql: typeof RESEND_CONTACT_SLOTS_OBSERVED_ALTER_SQL;
   resendNormAlterSql: typeof RESEND_MEMBER_EMAIL_NORMALIZED_ALTER_SQL;
   policy: typeof policy;
+  derivedModes: typeof DERIVED_TABLE_MODES;
+  derivedModeCheck: typeof assertValidDerivedMode;
+  derivedModeType: DerivedTableMode;
   backup: typeof runBackup;
   drill: typeof runDrill;
   restore: typeof runRestore;
@@ -842,7 +869,14 @@ export type CheckTypes = {
   platformKvUsed: typeof getKvD1DailyUsage;
   platformWfReserve: typeof reserveWorkflowD1Steps;
   platformWfUsed: typeof getWorkflowD1StepsUsed;
+  multiWorkerRoles: typeof MULTI_WORKER_ROOM_ROLES;
+  multiWorkerPreset: typeof MULTI_WORKER_ROOM_BUDGET_PRESET;
+  multiWorkerPreflight: typeof evaluateMultiWorkerRoomPreflight;
+  multiWorkerExceeded: typeof createMultiWorkerPreflightExceededResponse;
+  multiWorkerInput: MultiWorkerPreflightInput;
+  multiWorkerResult: MultiWorkerRoomPreflightResult;
   telemetryMeters: typeof DEFAULT_FREE_TIER_METERS;
+  multiWorkerTelemetryMeters: typeof MULTI_WORKER_ROOM_TELEMETRY_METERS;
   telemetrySnapshot: typeof getFreeTierBudgetSnapshot;
   telemetrySnapshotType: FreeTierBudgetSnapshot;
   telemetryMeterType: BudgetMeterSnapshot;

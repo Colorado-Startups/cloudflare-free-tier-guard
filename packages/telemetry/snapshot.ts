@@ -195,6 +195,22 @@ export const DEFAULT_FREE_TIER_METERS: readonly BudgetMeterSpec[] = Object.freez
   TELEMETRY_METER_PRESETS.resendEmailsMonthly,
 ]);
 
+export const MULTI_WORKER_ROOM_TELEMETRY_METERS: readonly BudgetMeterSpec[] = Object.freeze([
+  TELEMETRY_METER_PRESETS.workersRequests,
+  TELEMETRY_METER_PRESETS.d1RowsRead,
+  TELEMETRY_METER_PRESETS.d1RowsWritten,
+  TELEMETRY_METER_PRESETS.kvReads,
+  TELEMETRY_METER_PRESETS.kvWrites,
+  TELEMETRY_METER_PRESETS.kvDeletes,
+  TELEMETRY_METER_PRESETS.kvLists,
+  TELEMETRY_METER_PRESETS.doRequests,
+  TELEMETRY_METER_PRESETS.doGbSecondsMilli,
+  TELEMETRY_METER_PRESETS.doSqlRowsRead,
+  TELEMETRY_METER_PRESETS.doSqlRowsWritten,
+  TELEMETRY_METER_PRESETS.r2ClassAOps,
+  TELEMETRY_METER_PRESETS.r2ClassBOps,
+]);
+
 function assertObjectInput(value: unknown, label: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new RangeError(`${label} must be a non-null object`);

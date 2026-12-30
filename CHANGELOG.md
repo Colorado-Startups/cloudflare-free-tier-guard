@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in `external-rebuild` Derived Table Mode (`./backup`, `#69`)**: Added `DERIVED_TABLE_MODES`, `DerivedTableMode`, `assertValidDerivedMode()`, `BackupPolicy.derivedMode` (default `"fts5-rebuild"`), `D1Options.derivedMode`, and `TablePlan.externalRebuild`. Opting into `derivedMode: "external-rebuild"` lets `readSchema()`, `runBackup()`, `runDrill()`, and `runRestore()` carry internal-content FTS5 virtual tables and companion tracking tables (including `WITHOUT ROWID` metadata tables) created empty on restore for an external indexer, while keeping default fail-closed validation unchanged (including unlisted virtual tables and restoring an `external-rebuild` snapshot without opting in).
+- **Multi-Worker Room Budget Preset & Preflight Helper (`./platform`, `./telemetry`, `CFG-13`)**: Added deeply frozen `MULTI_WORKER_ROOM_ROLES`, `MULTI_WORKER_ROOM_BUDGET_PRESET`, `evaluateMultiWorkerRoomPreflight()`, and `createMultiWorkerPreflightExceededResponse()` to validate combined Worker script counts, zero-cron compliance, static assets, daily requests, D1/R2/KV/Durable Object headroom, and combined DO-alarm backup cadence before deploy, plus `MULTI_WORKER_ROOM_TELEMETRY_METERS` in `./telemetry`.
+
 ## [1.0.0] - 2026-12-29
 
 First stable SemVer `2.0.0` release covering all 11 subpath exports (`CFG-1` through `CFG-10`, `CFG-12`, and the `CFG-11` release pipeline, subpath export contract verification, and adoption guide). Existing git tags and GitHub Releases `v0.1.0` (`a533fc6`) and `v0.1.1` (`e0114b8`) remain immutable for existing tarball consumers.
