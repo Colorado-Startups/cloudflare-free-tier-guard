@@ -24,7 +24,7 @@ flowchart LR
 | Cloudflare Artifacts | `1,000` ops/day, `100` MB account / `32` MB repo, `64` MiB push, `32` MiB file, `50,000` objects, `1,000` repos | `900` ops/day safe cap, `90` MB / `28` MB storage caps, `100:1` read / `5:1` token ceil weighting, naming guard | `CFG-6` |
 | MCP / A2A / `/link` | Edge protocol surface | Protocol negotiation, body caps, CSRF, standalone hibernating WS relay | `CFG-5`, `CFG-8` |
 
-## What Ships Now (`v1.0.0`: `CFG-1` through `CFG-12`)
+## What Ships Now (`main`: `CFG-1` through `CFG-13`, `v1.0.0` released)
 
 | Export / File | Purpose |
 | --- | --- |
@@ -45,7 +45,7 @@ flowchart LR
 | `DEFAULT_LINK_LIMITS`, `createHibernatingLinkRelay()`, `HibernatingLinkRelayController`, `parseLinkFrame()`, `validateLinkClientFrame()`, `filterRelayHeaders()`, `createLinkJsonRpcErrorResponse()` | Standalone transport-only hibernating Durable Object WebSocket `/link` relay with injected auth hooks, `512` KB body cap, bounded queues, per-IP flood caps, `ping`/`pong` keepalive, and `CFG-7` budget integration (`./link`) |
 | `evaluateKvDailyGuard()`, `evaluateD1Guard()`, `evaluateWorkflowGuard()`, `evaluateWorkersAccountGuard()`, `createPlatformBudgetExceededResponse()`, `reserveKvD1DailyOps()`, `getKvD1DailyUsage()`, `reserveWorkflowD1Steps()`, `getWorkflowD1StepsUsed()`, `MULTI_WORKER_ROOM_BUDGET_PRESET`, `evaluateMultiWorkerRoomPreflight()`, `createMultiWorkerPreflightExceededResponse()` | Fail-closed Workers KV, D1 (`500` MB single-DB / `5` GB account / `10` DBs / queries / params / row size), Workflows (`3,000` steps/day / `1,024` per instance / `100` MB / `100` concurrent / `50` subrequests), Workers account (`5` Cron Triggers/account, `100` Workers, `20,000` Static Assets), and multi-worker room (`web` + `mcp` + DO-alarm `backup`) preflight guards with atomic D1 `spend_counters` reservations (`./platform`) |
 | `getFreeTierBudgetSnapshot()`, `createFreeTierGuardMiddleware()`, `createBudgetHealthHandler()`, `DEFAULT_FREE_TIER_METERS`, `MULTI_WORKER_ROOM_TELEMETRY_METERS`, `TELEMETRY_METER_PRESETS`, `createResendContactsMeterSpec()`, `classifyBudgetSeverity()`, `formatHeadroomHeader()` | Zero-PII unified `spend_counters` snapshot across daily/monthly meters (`80%` warn / `90%` critical / `100%` exhausted), single-statement atomic Worker fetch middleware with `RateLimit-*` / `X-Free-Tier-Headroom` / `Retry-After` headers and non-blocking `waitUntil` alerts, and authenticated `GET`/`HEAD` operator budget health endpoint (`./telemetry`) |
-| `createMcpWorkerHandler()`, `createServerCardHandler()`, `createAgentCardHandler()`, `buildMcpAppCardHtml()`, `HibernatingLinkRelay` | Hardened Streamable HTTP `/mcp`, SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay without OAuth/token issuance (`./edge`) |
+| `createMcpWorkerHandler()`, `isKnownMcpProbe()`, `classifyMcpClient()`, `createServerCardHandler()`, `createAgentCardHandler()`, `buildMcpAppCardHtml()`, `HibernatingLinkRelay` | Hardened Streamable HTTP `/mcp` with zero-PII `onTelemetry` hook and probe classifier (`#70`), SEP-2127 server card, A2A v1.0 `agent-card.json`, SEP-1865 MCP Apps, and hibernating WebSocket `/link` relay without OAuth/token issuance (`./edge`) |
 | `vitest.config.ts` & `wrangler.jsonc` | Zero-secret local `workerd` test harness with synthetic D1 (`DB`) and R2 (`BACKUP_BUCKET`) bindings |
 
 ## Resend Marketing vs Transactional Separation
@@ -97,7 +97,7 @@ See [`docs/adoption.md`](docs/adoption.md) for the `v1.0.0` adoption guide cover
 | `CFG-10` | Unified free-tier budget snapshot, headroom middleware, and operator alerts | Done ([#63](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/63)) |
 | `CFG-11` | Package release pipeline, subpath export contract verification, and `v1.0.0` adoption guide | Done ([#49](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/49), [#65](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/65), [`v1.0.0`](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/releases/tag/v1.0.0) published on [npmjs.org](https://www.npmjs.com/package/@colorado-startups/cloudflare-free-tier-guard) with OIDC provenance) |
 | `CFG-12` | Resend remote-contact inventory seeding and member-lifecycle-independent capacity ledger | Done ([#52](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/52), [#60](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/60)) |
-| `CFG-13` | Multi-worker room (`web` + `mcp` + DO-alarm `backup`) budget preset and free-tier preflight helper (plus `#69` `external-rebuild` backup mode toward `v1.1.0`) | In progress (PR open) |
+| `CFG-13` | Multi-worker room (`web` + `mcp` + DO-alarm `backup`) budget preset and free-tier preflight helper (plus `#69` `external-rebuild` backup mode toward `v1.1.0`) | Done ([#71](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/71), closes [#69](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/issues/69)) |
 
 ## Local Checks
 
