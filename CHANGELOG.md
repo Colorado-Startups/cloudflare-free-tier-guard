@@ -12,6 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-30
+
+Backwards-compatible minor release adding opt-in `external-rebuild` derived-table backup support (`#69`), zero-PII MCP telemetry and probe classification (`#70`), and the multi-worker room budget preset and preflight helper (`CFG-13`, `#71`).
+
+| Item | PRs / Issues | Summary |
+| --- | --- | --- |
+| `#69` | [#71](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/71) | Opt-in `external-rebuild` derived table mode for internal-content FTS5 and companion tracking tables (`./backup`) |
+| `#70` | [#70](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/70) | Zero-PII MCP `onTelemetry` hook, `isKnownMcpProbe()`, and coarse `classifyMcpClient()` (`./edge`) |
+| `CFG-13` | [#71](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/71) | Multi-worker room (`web` + `mcp` + DO-alarm `backup`) budget preset, preflight helper, and telemetry meters (`./platform`, `./telemetry`) |
+
 ### Added
 
 - **Opt-in `external-rebuild` Derived Table Mode (`./backup`, `#69`, [#71](https://github.com/Colorado-Startups/cloudflare-free-tier-guard/pull/71))**: Added `DERIVED_TABLE_MODES`, `DerivedTableMode`, `assertValidDerivedMode()`, `BackupPolicy.derivedMode` (default `"fts5-rebuild"`), `D1Options.derivedMode`, and `TablePlan.externalRebuild`. Opting into `derivedMode: "external-rebuild"` lets `readSchema()`, `runBackup()`, `runDrill()`, and `runRestore()` carry internal-content FTS5 virtual tables and companion tracking tables (including `WITHOUT ROWID` metadata tables) created empty on restore for an external indexer, while keeping default fail-closed validation unchanged (rejects unlisted virtual tables and fails before `createTables` when restoring an `external-rebuild` snapshot without opting in).
